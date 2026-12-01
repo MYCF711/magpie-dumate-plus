@@ -1,0 +1,15 @@
+node_modules/
+*.tgz
+*.log
+.DS_Store
+_*.mjs
+magpie-plugin-contract-full.txt
+
+# 会话棋谱（本地参考，体积大，不进包也不进仓库）
+kifu/
+
+# 公开包构建产物（本地准备，不进开发仓历史）
+_public/
+
+# 运行时产物
+_acceptance/
