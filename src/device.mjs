@@ -14,12 +14,13 @@
 
 import { createHmac, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { USER_DATA_DIR_NAME } from "./context.mjs"
+import { writeJson } from "./store.mjs"
 
 /** 官方 addon（随包携带，SHA256 见 vendor/SHA256SUMS.txt） */
 export const ADDON_PATH = fileURLToPath(new URL("../vendor/device_info.node", import.meta.url))
@@ -149,23 +150,12 @@ export function readPersistedDeviceId(file = persistedDeviceFile()) {
   }
 }
 
-/** 0600 原子写（临时文件 + rename；失败不影响主流程）。 */
+/**
+ * 0600 原子写，走 store.writeJson：临时文件 + rename，瞬时失败退避重试；失败不影响主流程。
+ * 不在这里再手抄一份 —— 那份没有重试，两个宿主进程同时写会静默丢掉这次的设备 ID。
+ */
 export function persistDeviceId(id, file = persistedDeviceFile()) {
-  let tmp = null
-  try {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
-    writeFileSync(tmp, JSON.stringify({ id, at: new Date().toISOString() }), { mode: 0o600, flag: "wx" })
-    renameSync(tmp, file)
-    return true
-  } catch {
-    if (tmp) {
-      try {
-        rmSync(tmp, { force: true })
-      } catch {}
-    }
-    return false
-  }
+  return writeJson(file, { id, at: new Date().toISOString() })
 }
 
 /**

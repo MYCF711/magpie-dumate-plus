@@ -51,18 +51,56 @@ export function readJson(file, fallback = null) {
 }
 
 /**
+ * rename 瞬时失败的退避表（毫秒）：先立即重试一次，再逐次拉长。
+ * Windows 上两个进程同时替换同一个目标时，MoveFileEx 会报 EPERM —— 实测
+ * 2 个进程并发写同一文件，8% 的写被丢；4 个进程 31%。杀毒 / 索引短暂占用目标同理。
+ * 同一个进程里 writeJson 是同步的，不会自己撞自己；撞的是「网关宿主 +
+ * 一次 `magpie plugin …` 命令」这类两个宿主进程。只有真撞上才付等待的代价，
+ * 名义上限约 30ms。
+ */
+const RENAME_RETRY_DELAYS_MS = [0, 1, 2, 4, 8, 16]
+
+/** 重试有意义的三种瞬时错误；ENOENT（临时文件没了）这类直接放弃。 */
+const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"])
+
+/** 同步等待（主线程与 worker 都可用），不依赖定时器。 */
+function sleepSync(ms) {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/**
+ * rename 替换目标：瞬时失败按退避表重试，重试耗尽抛出最后一次的错误。
+ * 等待时长带 ±50% 抖动 —— 免得两个撞上的进程步调一致，每次重试再撞。
+ */
+function renameReplacing(tmp, file, rename, sleep) {
+  let lastError = null
+  for (const delay of RENAME_RETRY_DELAYS_MS) {
+    if (delay > 0) sleep(Math.ceil(delay * (0.5 + Math.random())))
+    try {
+      return rename(tmp, file)
+    } catch (error) {
+      if (!TRANSIENT_RENAME_CODES.has(error?.code)) throw error
+      lastError = error
+    }
+  }
+  throw lastError
+}
+
+/**
  * 原子写。**必须走这条** —— 直接 `writeFileSync` 写到一半被关机，
  * 下次启动读到半截 JSON，`JSON.parse` 抛错，然后整个钩子炸掉。
  * 临时文件与目标同目录、同分区，进程号加随机值避免并发写互相覆盖；
- * 写完后 rename 原子替换，失败时清理临时文件并保留旧文件。
+ * 写完后 rename 原子替换（瞬时失败退避重试，见 RENAME_RETRY_DELAYS_MS），
+ * 最终失败时清理临时文件并保留旧文件。
+ * @param {{rename?: typeof renameSync, sleep?: (ms: number) => void}} [deps] 测试注入用
  */
-export function writeJson(file, value) {
+export function writeJson(file, value, { rename = renameSync, sleep = sleepSync } = {}) {
   let tmp = null
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
     writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: "wx" })
-    renameSync(tmp, file)
+    renameReplacing(tmp, file, rename, sleep)
     return true
   } catch {
     if (tmp) {

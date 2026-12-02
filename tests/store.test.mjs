@@ -1,8 +1,8 @@
-// 存储语义锁：原子写、失败保留旧值、权限与厂商时区日历。
+// 存储语义锁：原子写（含 rename 瞬时失败的退避重试）、失败保留旧值、权限与厂商时区日历。
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Worker } from "node:worker_threads"
@@ -49,9 +49,10 @@ test("writeJson：并发写不共享临时名，最终 JSON 完整", async (t) =
 
   for (const result of results) {
     assert.equal(result.error, undefined)
-    assert.equal(result.succeeded > 0, true)
-    // Windows 并发替换同一目标可能瞬时失败，writeJson 的契约允许返回 false
     if (process.platform !== "win32") assert.equal(result.succeeded, 30)
+    // Windows 并发替换同一目标会瞬时 EPERM：退避重试后契约仍允许返回 false，
+    // 但不能像没有重试时那样整线程几乎全丢（实测无重试每线程 5–12/30，有重试 ≥ 28/30）
+    else assert.ok(result.succeeded >= 24, `Windows 下重试后每线程至少 24/30，实际 ${result.succeeded}`)
     assert.equal(result.pid, process.pid, "线程共享进程号，因此临时名还必须有随机部分")
   }
   const saved = JSON.parse(readFileSync(file, "utf8"))
@@ -59,6 +60,62 @@ test("writeJson：并发写不共享临时名，最终 JSON 完整", async (t) =
   assert.equal(Number.isInteger(saved.iteration), true)
   assert.equal(saved.padding, "完整数据".repeat(1000))
   assert.deepEqual(readdirSync(dirname(file)).filter((name) => name.endsWith(".tmp")), [])
+})
+
+// ── rename 瞬时失败的退避重试 ──────────────────────────────────────────
+// Windows 上两个进程同时替换同一个目标，MoveFileEx 报 EPERM；不重试这次写就静默丢了。
+
+/** 前 failures 次 rename 抛指定错误码，之后交给真正的 renameSync；记录调用与等待。 */
+function flakyRename(failures, code) {
+  const calls = { rename: 0, sleeps: [] }
+  const rename = (from, to) => {
+    calls.rename += 1
+    if (calls.rename <= failures) throw Object.assign(new Error(`rename ${code}（模拟瞬时失败）`), { code })
+    return renameSync(from, to)
+  }
+  const sleep = (ms) => calls.sleeps.push(ms)
+  return { rename, sleep, calls }
+}
+
+test("writeJson：rename 瞬时 EPERM / EACCES / EBUSY，退避重试后写成功", (t) => {
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const dir = temporaryDirectory(t)
+    const file = join(dir, "retry.json")
+    // 只注入 rename：等待用真实的 sleepSync，顺带盖住主线程上的 Atomics.wait
+    const { rename, calls } = flakyRename(2, code)
+
+    assert.equal(writeJson(file, { ok: code }, { rename }), true)
+    assert.equal(calls.rename, 3, "失败 2 次后第 3 次成功")
+    assert.deepEqual(readJson(file), { ok: code })
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
+  }
+})
+
+test("writeJson：重试耗尽返回 false，旧文件保持不变，临时文件已清理", (t) => {
+  const dir = temporaryDirectory(t)
+  const file = join(dir, "keep.json")
+  assert.equal(writeJson(file, { keep: true }), true)
+  const { rename, sleep, calls } = flakyRename(Infinity, "EPERM")
+
+  assert.equal(writeJson(file, { keep: false }, { rename, sleep }), false)
+  assert.equal(calls.rename, calls.sleeps.length + 1, "先立即重试一次，之后每等一次再试")
+  assert.ok(calls.sleeps.length >= 4, `应有多次退避，实际等了 ${calls.sleeps.length} 次`)
+  for (const ms of calls.sleeps) assert.ok(ms >= 1 && ms <= 24, `单次等待应在 1–24ms，实际 ${ms}`)
+  assert.deepEqual(readJson(file), { keep: true })
+  assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
+})
+
+test("writeJson：非瞬时错误（ENOENT）不重试，直接返回 false 并清理临时文件", (t) => {
+  const dir = temporaryDirectory(t)
+  const file = join(dir, "keep.json")
+  assert.equal(writeJson(file, { keep: true }), true)
+  const { rename, sleep, calls } = flakyRename(Infinity, "ENOENT")
+
+  assert.equal(writeJson(file, { keep: false }, { rename, sleep }), false)
+  assert.equal(calls.rename, 1, "只试一次")
+  assert.equal(calls.sleeps.length, 0, "不等待")
+  assert.deepEqual(readJson(file), { keep: true })
+  assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), [])
 })
 
 test("writeJson：序列化失败返回 false，旧文件保持不变", (t) => {
