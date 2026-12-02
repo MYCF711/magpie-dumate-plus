@@ -34,6 +34,7 @@ import { CODES, errorResponse } from "./http.mjs"
 import { rewriteRefusal } from "./status.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
 import { scrubThinkJSON, scrubThinkSSE } from "./think-scrub.mjs"
+import { maybeRetryStopNoTool } from "./stopguard.mjs"
 import { clampBodyNames } from "./name-clamp.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
@@ -296,12 +297,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
     headers.set("Baggage", baggage.join(","))
     headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
 
-    const forward = (authBearer) => {
+    const forward = (authBearer, bodyOverride) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
       return fetchImpl(url.toString(), {
         method: init?.method ?? req?.method ?? "POST",
         headers,
-        body: finalBody,
+        body: bodyOverride ?? finalBody,
         signal: init?.signal ?? req?.signal,
         redirect: "error",
       })
@@ -321,6 +322,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
     //    rewriteRefusal 只读 clone，未命中保持原对象；403 失效文案补 signIn（m4）。
     //    其余状态（含 200 流）绝不读流，Response 原样返回（坑 8）。
     //    例外（issue #1）：门控模型把 <think> 推理写进 delta.content，只包它们的 SSE 流。──
+    res = await maybeRetryStopNoTool({
+      res,
+      forward: (bodyOverride) => forward(bearer, bodyOverride),
+      bodyText: finalBody,
+    })
+
     const scrubThink = usesThinkInContent(finalBody)
     async function finalizeUpstream(r) {
       if (r.status === 400 || r.status === 422) return rewriteRefusal(r)
@@ -367,7 +374,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
       tokenManager.invalidate(c)
       try {
         const fresh = await tokenManager.getBearer(c)
-        const retried = await forward(fresh)
+        const retriedRaw = await forward(fresh)
+        const retried = await maybeRetryStopNoTool({
+          res: retriedRaw,
+          forward: (bodyOverride) => forward(fresh, bodyOverride),
+          bodyText: finalBody,
+        })
         if (retried.status === 401) return withSignIn(retried, "expired")
         return finalizeUpstream(retried)
       } catch {

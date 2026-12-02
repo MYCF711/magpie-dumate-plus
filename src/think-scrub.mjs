@@ -215,3 +215,46 @@ export function scrubThinkJSON(body) {
   })
   return changed ? { ...body, choices: out } : null
 }
+
+/** Remove inline  thinking blocks (depth-aware; an unclosed block drops the rest). */
+export function stripThinkText(input) {
+  const s = String(input ?? "")
+  const lower = s.toLowerCase()
+  let out = ""
+  let depth = 0
+  let i = 0
+  while (i < s.length) {
+    const open = lower.indexOf("<think", i)
+    const close = lower.indexOf("</think>", i)
+    if (depth === 0) {
+      if (close >= 0 && (open < 0 || close < open)) {
+        i = close + 8
+        continue
+      }
+      if (open < 0) {
+        out += s.slice(i)
+        break
+      }
+      out += s.slice(i, open)
+      const gt = s.indexOf(">", open)
+      if (gt < 0) break
+      depth = 1
+      i = gt + 1
+      continue
+    }
+    if (open >= 0 && (close < 0 || open < close)) {
+      const gt = s.indexOf(">", open)
+      if (gt < 0) break
+      depth += 1
+      i = gt + 1
+      continue
+    }
+    if (close >= 0) {
+      depth -= 1
+      i = close + 8
+      continue
+    }
+    break
+  }
+  return out
+}
