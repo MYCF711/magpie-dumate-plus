@@ -1,0 +1,9 @@
+{
+  "package": "magpie-dumate-plus",
+  "name": "百度搭子 DuMate",
+  "providers": ["dumate"],
+  "summary": {
+    "en": "Sign in to Baidu DuMate with your desktop-client session; chat models, points quota and daily check-in.",
+    "zh": "复用百度搭子桌面客户端登录态；聊天模型、积分额度与每日签到。"
+  }
+}
