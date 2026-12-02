@@ -207,6 +207,10 @@ test("白名单：gpt-6-1-sol / gpt-6-2-astra 在 live 出现即列入（limit �
   assert.ok(models["gpt-6-2-astra"])
   assert.equal(models["gpt-6-1-sol"].limit.context, 1_050_000)
   assert.equal(models["gpt-6-1-sol"].capabilities.input.image, true)
+  // 思考档位：gpt-6 声明 low/high/max，reasoning 显式 true
+  assert.equal(models["gpt-6-1-sol"].reasoning, true)
+  assert.deepEqual(Object.keys(models["gpt-6-1-sol"].variants), ["low", "high", "max"])
+  assert.deepEqual(Object.keys(models["gpt-6-2-astra"].variants), ["low", "high", "max"])
 })
 
 test("outputLimitsOf：正整数 output 索引", () => {

@@ -58,6 +58,12 @@ const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in|�
 const positive = (n) => Number.isSafeInteger(n) && n > 0
 const V41 = "deepseek-v41-flash"
 const V41_VARIANTS = { none: {}, low: {}, high: {}, max: {} }
+/** gpt-6 实测接受 reasoning_effort（2026-12-02：max 明显生效）；声明档位给客户端。 */
+const GPT6_VARIANTS = { low: {}, high: {}, max: {} }
+const VARIANTS_BY_ID = {
+  "gpt-6-1-sol": GPT6_VARIANTS,
+  "gpt-6-2-astra": GPT6_VARIANTS,
+}
 
 function isInternal(id) {
   if (EXCLUDED_INTERNAL_IDS.has(id)) return true
@@ -135,6 +141,7 @@ export function liveEntryOf(row, metaById, snapshotById) {
   const thinkingMode = row?.thinking?.mode
   const reasoning =
     id === V41 ||
+    Object.hasOwn(VARIANTS_BY_ID, id) ||
     meta?.reasoning === true ||
     snap?.reasoning === true ||
     (typeof thinkingMode === "string" && thinkingMode !== "" && thinkingMode !== "never")
@@ -150,7 +157,7 @@ export function liveEntryOf(row, metaById, snapshotById) {
     outputMods,
     reasoning,
     toolcall,
-    variants: id === V41 ? V41_VARIANTS : (snap?.variants ?? undefined),
+    variants: id === V41 ? V41_VARIANTS : (VARIANTS_BY_ID[id] ?? snap?.variants ?? undefined),
   })
 }
 
