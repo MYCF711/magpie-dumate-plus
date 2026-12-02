@@ -154,10 +154,18 @@ export function liveEntryOf(row, metaById, snapshotById) {
   })
 }
 
+/**
+ * 快照未覆盖、但已确认是聊天模型的 id（显式白名单）。
+ * gpt-6-1-sol / gpt-6-2-astra：2026-12-02 live 目录实测存在（issue #1 复现模型），
+ * 快照 asOf 2026-11-13 未收录；元数据（limit/模态）仍以 live 为准。
+ */
+const EXTRA_CHAT_IDS = ["gpt-6-1-sol", "gpt-6-2-astra"]
+
 /** 已知聊天集：快照 22 ∪ opencode 元数据真实 id ∪ 显式白名单。 */
 export function knownChatIds(metaById) {
   const ids = new Set(Object.keys(SNAPSHOT))
   ids.add("model-text")
+  for (const id of EXTRA_CHAT_IDS) ids.add(id)
   for (const m of Object.values(metaById ?? {})) {
     if (m?.id && !isInternal(m.id)) ids.add(m.id)
   }

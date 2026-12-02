@@ -32,8 +32,23 @@ import {
 import { CODES, errorResponse } from "./http.mjs"
 import { rewriteRefusal } from "./status.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
+import { scrubThinkSSE } from "./think-scrub.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
+
+/** issue #1：会把 <think> 推理写进 delta.content 的模型（只对它们包流）。 */
+const THINK_IN_CONTENT_MODELS = ["gpt-6-1-sol", "gpt-6-2-astra"]
+
+/** 从请求体判断是否门控模型；先 includes 快路径，再精确比对 model 字段。 */
+function usesThinkInContent(bodyText) {
+  if (typeof bodyText !== "string") return false
+  if (!THINK_IN_CONTENT_MODELS.some((m) => bodyText.includes(m))) return false
+  try {
+    return THINK_IN_CONTENT_MODELS.includes(JSON.parse(bodyText)?.model)
+  } catch {
+    return false
+  }
+}
 
 /** 必须由插件决定的头（进来的同名值一律丢弃）。 */
 const OWNED_HEADERS = [
@@ -284,10 +299,22 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
 
     // ── 400/422 业务错误分类（黑盒 M4）：余额→402 / 模型→404 / 限流→429 / 超时→504…
     //    rewriteRefusal 只读 clone，未命中保持原对象；403 失效文案补 signIn（m4）。
-    //    其余状态（含 200 流）绝不读流，Response 原样返回（坑 8）。──
+    //    其余状态（含 200 流）绝不读流，Response 原样返回（坑 8）。
+    //    例外（issue #1）：门控模型把 <think> 推理写进 delta.content，只包它们的 SSE 流。──
+    const scrubThink = usesThinkInContent(finalBody)
     async function finalizeUpstream(r) {
       if (r.status === 400 || r.status === 422) return rewriteRefusal(r)
       if (r.status === 403) return mark403LoginBroken(r)
+      if (
+        scrubThink &&
+        r.status === 200 &&
+        r.body &&
+        /text\/event-stream/i.test(r.headers.get("content-type") ?? "")
+      ) {
+        const headers = new Headers(r.headers)
+        headers.delete("content-length")
+        return new Response(scrubThinkSSE(r.body), { status: r.status, statusText: r.statusText, headers })
+      }
       return r
     }
 

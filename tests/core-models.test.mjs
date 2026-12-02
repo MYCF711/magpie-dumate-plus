@@ -192,6 +192,21 @@ test("knownChatIds：快照 ∪ 元数据 ∪ model-text；内部 id 不进", ()
   assert.equal(ids.has("glm-54"), true)
   assert.equal(ids.has("model-routing"), false)
   assert.equal(ids.has("deepseek-v41-flash"), true)
+  // 快照未收录的新聊天模型：显式白名单
+  assert.equal(ids.has("gpt-6-1-sol"), true)
+  assert.equal(ids.has("gpt-6-2-astra"), true)
+})
+
+test("白名单：gpt-6-1-sol / gpt-6-2-astra 在 live 出现即列入（limit 以 live 为准）", async () => {
+  const f = mockFetch([liveRes([
+    row("gpt-6-1-sol", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
+    row("gpt-6-2-astra", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
+  ])])
+  const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
+  assert.ok(models["gpt-6-1-sol"])
+  assert.ok(models["gpt-6-2-astra"])
+  assert.equal(models["gpt-6-1-sol"].limit.context, 1_050_000)
+  assert.equal(models["gpt-6-1-sol"].capabilities.input.image, true)
 })
 
 test("outputLimitsOf：正整数 output 索引", () => {
