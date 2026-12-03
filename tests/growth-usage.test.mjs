@@ -73,6 +73,20 @@ test("分池：余额只算 dumate+active，comate 与 inactive 分期不进余�
   assert.match(future.display, /21000/)
 })
 
+test("status=used 的已用完池不算未来分期", () => {
+  const u = computeUsage(overview({
+    subscription: [
+      pkg({ packageId: "used1", totalPoints: "1000.00", usedPoints: "1000.00", status: "used" }),
+      pkg({ packageId: "used2", totalPoints: "5000.00", usedPoints: "5000.00", status: "used" }),
+      pkg({ packageId: "future1", status: "inactive", totalPoints: "3000.00" }),
+    ],
+  }), CREDS)
+  const future = u.windows.find((w) => w.name === "未来分期")
+  assert.ok(future, "真正的 inactive 分期仍应有提示")
+  assert.match(future.display, /3000/)
+  assert.doesNotMatch(future.display, /6000|1000/)
+})
+
 test("product 缺省按 dumate；usedPoints 十进制字符串精度", () => {
   const p = pkg({ totalPoints: "100.50", usedPoints: "0.25" })
   delete p.product

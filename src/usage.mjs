@@ -93,7 +93,8 @@ export function computeUsage(result, creds = {}) {
   ].filter((p) => p && typeof p === "object")
 
   const activeDumate = pools.filter((p) => isDumate(p) && p.status === "active")
-  const inactiveDumate = pools.filter((p) => isDumate(p) && p.status !== "active")
+  // status="used" 是已用完的历史包，不是未生效的未来分期；只提示真正未生效的包。
+  const inactiveDumate = pools.filter((p) => isDumate(p) && p.status !== "active" && p.status !== "used")
 
   const total = activeDumate.reduce((s, p) => s + num(p.totalPoints), 0)
   const used = activeDumate.reduce((s, p) => s + num(p.usedPoints), 0)
