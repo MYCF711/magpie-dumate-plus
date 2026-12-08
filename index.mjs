@@ -324,6 +324,17 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
           description: "关闭（默认）：每账号独立虚拟设备指纹（推荐，反风控隔离，不等于本机真实指纹）；开启：machine 模式，与本机官方客户端同设备。",
           default: false,
         },
+        {
+          // 上游挂起保护（opt-in）：默认关 = 聊天通道与以前完全一样（不加超时、不包流）。
+          // 开着时见 src/upstream-guard.mjs。
+          key: "upstream_guard",
+          label: "上游挂起保护",
+          description:
+            "开启后给聊天请求加看门狗：流式请求 3 分钟收不到响应头、或响应 3 分钟没有新数据时主动断开" +
+            "（回 504 或在流里报错），不再无限等待、占着并发。正常的慢请求不受影响；" +
+            "非流式请求只保护「已返回 200 但正文不来」的情况。",
+          default: false,
+        },
       ],
 
       // ② 三种登录方式
@@ -543,6 +554,8 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             getOutputLimit: (model) => outputLimits.get(model),
             // 诊断开关：默认关；开着时只记「帧骨架」（不记正文），见 src/stop-evidence-log.mjs
             getEvidenceLog: () => option("evidence_log"),
+            // 上游挂起保护：默认关；每次请求现读，见 src/upstream-guard.mjs
+            getUpstreamGuard: () => option("upstream_guard"),
           }),
         }
       },

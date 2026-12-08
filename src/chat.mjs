@@ -11,7 +11,7 @@
 //   · Baggage / Traceparent（W3C，随机 hex）
 //   · 网关 401 → 清 token 缓存 + 换新 token 重试一次；仍 401 → signIn expired
 //
-// 体改写（工具 schema 绝不改）：
+// 体改写（工具 schema 默认绝不改）：
 //   · v41-flash 推理映射（src/reasoning.mjs）
 //   · max_tokens 默认钳 32768（调用方更小值保留；不超过模型 output 上限）
 //   · stream:true 确保 stream_options.include_usage
@@ -20,6 +20,12 @@
 //   · 远程 http(s) image_url 本机下载转 data URI（≤10MiB、15s、失败保留原样）
 //   · 改 body 后删 content-length / content-encoding
 //   · extra_parameters 默认不加、保持透传（lead 裁定）
+//
+// 上游异常兜底（都不碰正常请求）：
+//   · WAF 拦截页 403：等 3 秒重发一次（登录失效 / 确定性 403 不重试）
+//   · 带工具定义的请求被 400/422 拒绝：工具定义修形后重发一次（src/tool-shape.mjs）
+//   · 上游挂起保护：opt-in 开关 upstream_guard（src/upstream-guard.mjs）
+// 两处重发都只发生在上游明确拒绝、还没产生任何内容的时候（ERROR-CODES §5.4）。
 
 import { randomUUID, randomBytes } from "node:crypto"
 import {
@@ -36,6 +42,8 @@ import { normalizeReasoningBody } from "./reasoning.mjs"
 import { scrubThinkJSON, scrubThinkSSE } from "./think-scrub.mjs"
 import { tapSkeleton, appendEvidence, buildEvidenceEntry } from "./stop-evidence-log.mjs"
 import { clampBodyNames } from "./name-clamp.mjs"
+import { UPSTREAM_IDLE_MS, guardResponseBody, isStreamingBody, raceForHeaders } from "./upstream-guard.mjs"
+import { fixToolShape, looksLikeToolShapeIssue } from "./tool-shape.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 
@@ -220,19 +228,65 @@ async function mark403LoginBroken(res) {
 }
 
 /**
+ * WAF / CDN 拦截页的 403：瞬态，等一下重发一次即可。
+ * 只认拦截页的特征词 —— 模型无权限、UA 被拒（「网络繁忙，请稍后重试」）这类确定性 403
+ * 不重试，否则每条都要白等一轮。
+ */
+const WAF_BLOCK_403 = /site owner has blocked|you have been blocked|attention required|cloudflare|cf-ray|error code:\s*10\d\d|request blocked/i
+const WAF_RETRY_DELAY_MS = 3_000
+
+/** 可被调用方 signal 打断的等待；取消时以 AbortError 拒绝（沿用聊天通道现有的 504 出口）。 */
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const aborted = () => Object.assign(new Error("DuMate 请求已取消"), { name: "AbortError" })
+    if (signal?.aborted) {
+      reject(aborted())
+      return
+    }
+    let timer = null
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(aborted())
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
+}
+
+/**
  * 创建聊天 fetch。
  * @param {{tokenManager:{getBearer:Function,invalidate:Function}, deviceId?:string, accountId?:string,
  *          creds?:object, getCreds?:()=>Promise<object>, fetchImpl?:Function,
  *          deviceIdFor?:(creds:object)=>string|Promise<string>,
  *          getOutputLimit?:(model:string)=>number|undefined,
- *          getEvidenceLog?:()=>boolean, getEvidenceLogFile?:()=>string|undefined}} o
+ *          getEvidenceLog?:()=>boolean, getEvidenceLogFile?:()=>string|undefined,
+ *          getUpstreamGuard?:()=>boolean, idleMs?:number, wafRetryDelayMs?:number}} o
  *   deviceIdFor：账号级设备解析（虚拟设备默认，index 注入）；优先于固定 deviceId。
  *   getEvidenceLogFile：日志落盘路径（可选）。生产不传 = 默认 `~/.cache/magpie/…`；
  *   测试必须显式指到临时目录 —— 否则跑一次测试就会删掉用户攒的真实样本
  *   （这个坑由报者 @Zey0829 在 issue #5 指出，2026-12-07T08:04）。
+ *   getUpstreamGuard：上游挂起保护的开关，每次请求现读（默认关 = 不加任何超时、不包流）。
+ *   idleMs / wafRetryDelayMs：看门狗与重发等待的时长，测试注入用。
  * @returns {(input:string|URL|Request, init?:object)=>Promise<Response>}
  */
-export function createChatFetch({ tokenManager, deviceId, accountId, creds, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, getEvidenceLog, getEvidenceLogFile } = {}) {
+export function createChatFetch({
+  tokenManager,
+  deviceId,
+  accountId,
+  creds,
+  getCreds,
+  fetchImpl = fetch,
+  getOutputLimit,
+  deviceIdFor,
+  getEvidenceLog,
+  getEvidenceLogFile,
+  getUpstreamGuard,
+  idleMs = UPSTREAM_IDLE_MS,
+  wafRetryDelayMs = WAF_RETRY_DELAY_MS,
+} = {}) {
   return async function chatFetch(input, init = {}) {
     const req = input instanceof Request ? input : null
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : req?.url ?? ""
@@ -313,20 +367,89 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
     headers.set("Baggage", baggage.join(","))
     headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
 
-    const forward = (authBearer) => {
+    // 实际发往上游的请求体：400 自愈重发后会被换成修过的那份（证据日志要记真正发出去的）
+    let sentBody = finalBody
+    const requestSignal = init?.signal ?? req?.signal
+    // 每次请求现读开关（HOOKS 四之一：切换不重跑工厂）
+    const guardOn = () => {
+      try {
+        return getUpstreamGuard?.() === true
+      } catch {
+        return false
+      }
+    }
+    const send = (authBearer, bodyText) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
-      return fetchImpl(url.toString(), {
+      const request = {
         method: init?.method ?? req?.method ?? "POST",
         headers,
-        body: finalBody,
-        signal: init?.signal ?? req?.signal,
+        body: bodyText,
         redirect: "error",
-      })
+      }
+      // 开关关着：与以前逐字节一致（同一个 signal、同一个 Promise，不读流）
+      if (!guardOn()) return fetchImpl(url.toString(), { ...request, signal: requestSignal })
+      // 开着：用自己的 controller 串起调用方的 signal（看门狗到点要能真的断开上游）。
+      // 只有流式请求等「响应头」—— 非流式的响应头要等整轮生成完才到，和慢分不开。
+      const controller = new AbortController()
+      if (requestSignal?.aborted) controller.abort(requestSignal.reason)
+      else requestSignal?.addEventListener?.("abort", () => controller.abort(requestSignal.reason), { once: true })
+      const pending = fetchImpl(url.toString(), { ...request, signal: controller.signal })
+      return isStreamingBody(bodyText) ? raceForHeaders(pending, { timeoutMs: idleMs, controller }) : pending
+    }
+    /** 发一次上游请求；200 响应按需装空闲看门狗（第一个真实数据块到手前不交给调用方）。 */
+    const forward = async (authBearer, bodyText = sentBody) => {
+      const first = await send(authBearer, bodyText)
+      if (!guardOn() || first.status !== 200 || !first.body) return first
+      const sse = /text\/event-stream/i.test(first.headers.get("content-type") ?? "")
+      return guardResponseBody(first, { idleMs, sse, signal: requestSignal })
+    }
+    /** 释放被放弃的响应体（clone 已读过文案，原 body 没人再读）。 */
+    const dropBody = (res) => {
+      try {
+        Promise.resolve(res?.body?.cancel?.()).catch(() => {})
+      } catch {}
+    }
+    /** WAF 拦截页 403：等一下重发一次。登录失效与确定性 403 不重试、原对象透传。 */
+    const retryWaf403 = async (first, authBearer = bearer) => {
+      if (first.status !== 403) return first
+      let text = ""
+      try {
+        text = await first.clone().text()
+      } catch {
+        return first
+      }
+      if (CHAT_LOGIN_BROKEN_403.test(text) || !WAF_BLOCK_403.test(text)) return first
+      dropBody(first)
+      await sleep(wafRetryDelayMs, requestSignal)
+      return forward(authBearer)
+    }
+    /**
+     * 带工具定义的请求被 400/422 拒绝：把工具定义修成上游认的形状后重发一次。
+     * 重发仍被拒 → 如实返回上游这次的错误（不无限重试，也不假装成功）。
+     */
+    const retryToolShape = async (first, authBearer = bearer) => {
+      if (first.status !== 400 && first.status !== 422) return first
+      let text = ""
+      try {
+        text = await first.clone().text()
+      } catch {
+        return first
+      }
+      if (!looksLikeToolShapeIssue(text)) return first
+      const fixed = fixToolShape(sentBody)
+      if (!fixed.changed) return first
+      dropBody(first)
+      const retried = await forward(authBearer, fixed.text)
+      if (retried.status === 400 || retried.status === 422) return retried
+      sentBody = fixed.text
+      return retried
     }
 
     let res
     try {
       res = await forward(bearer)
+      res = await retryWaf403(res)
+      res = await retryToolShape(res)
     } catch (e) {
       if (e?.name === "TimeoutError" || e?.name === "AbortError") {
         return errorResponse(`DuMate 网关等待超时：${e?.message ?? e}`, 504, CODES.upstreamTimeout, { signIn: "kept" })
@@ -399,7 +522,7 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
                   }
                 })()
                 appendEvidence(
-                  buildEvidenceEntry({ requestBody: finalBody, skeleton, model: modelOf(finalBody) }),
+                  buildEvidenceEntry({ requestBody: sentBody, skeleton, model: modelOf(sentBody) }),
                   file ? { file } : undefined,
                 )
               } catch {
@@ -439,8 +562,10 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
       tokenManager.invalidate(c)
       try {
         const fresh = await tokenManager.getBearer(c)
-        const retried = await forward(fresh)
+        let retried = await forward(fresh)
         if (retried.status === 401) return withSignIn(retried, "expired")
+        retried = await retryWaf403(retried, fresh)
+        retried = await retryToolShape(retried, fresh)
         return finalizeUpstream(retried)
       } catch {
         return withSignIn(res, "expired")

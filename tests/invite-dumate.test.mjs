@@ -517,7 +517,7 @@ test("index 装配：invite_mode 开关（default false/top）；登录方式无
   freshHome()
   const { DumateAuthPlugin } = await import("../index.mjs")
   const plugin = await DumateAuthPlugin({ client: {} })
-  assert.equal(plugin.auth.options.length, 8)
+  assert.equal(plugin.auth.options.length, 9)
   const opt = plugin.auth.options.find((o) => o.key === "invite_mode")
   assert.ok(opt)
   assert.equal(opt.default, false)
