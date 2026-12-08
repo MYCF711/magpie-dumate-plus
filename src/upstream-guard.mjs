@@ -125,10 +125,12 @@ export async function raceForHeaders(pending, { timeoutMs, controller } = {}) {
     timer = setTimeout(() => {
       timedOut = true
       const error = timeoutError(`DuMate 上游 ${seconds(timeoutMs)} 秒没有返回响应头（上游挂起），已断开`)
+      // 先让看门狗落定、再 abort：遵守 signal 的 fetch 会在 abort 的当下就拒绝，
+      // 顺序反了 race 会拿到它的 AbortError，超时原因就丢了。
+      reject(error)
       try {
         controller?.abort(error)
       } catch {}
-      reject(error)
     }, timeoutMs)
   })
   promise.then(

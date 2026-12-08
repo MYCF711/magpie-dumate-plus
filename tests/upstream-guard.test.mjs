@@ -6,6 +6,7 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
+import { register } from "node:module"
 
 import { createChatFetch } from "../src/chat.mjs"
 import {
@@ -16,6 +17,7 @@ import {
   raceForHeaders,
 } from "../src/upstream-guard.mjs"
 import { GATEWAY_BASE } from "../src/context.mjs"
+import { CODES } from "../src/http.mjs"
 
 const CHAT_URL = `${GATEWAY_BASE}/chat/completions`
 const DEVICE = `1|windows.${"56".repeat(32)}`
@@ -469,4 +471,138 @@ test("401 刷新 token 后遇到 WAF 403 → 用新 token 重发", async () => {
   const res = await run()
   assert.equal(res.status, 200)
   assert.deepEqual(calls.map((call) => call.authorization), ["Bearer old", "Bearer fresh", "Bearer fresh"])
+})
+
+// ── 入口接线：卡片开关 → index.mjs → 聊天通道（走完整入口，零出站）────────────
+//
+// 上面都是直接给 createChatFetch 注入 getUpstreamGuard —— 入口那根线接错了照样全绿。
+// 这里从 DumateAuthPlugin 起步：只桩掉「换网关 token」（src/token.mjs）和全局 fetch；
+// 设备 ID 走 ctx.dumate.deviceIdFor 注入缝。开关按生产口径从 ctx.magpie.option 现读。
+
+register(
+  `data:text/javascript,${encodeURIComponent(`
+const STUB = ${JSON.stringify(`data:text/javascript,${encodeURIComponent(
+  `export function createTokenManager(){ return { getBearer: async () => "FAKE-ENTRY-TOKEN", invalidate() {} }; }`,
+)}`)};
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === "./src/token.mjs") return { url: STUB, shortCircuit: true };
+  return nextResolve(specifier, context);
+}
+`)}`,
+)
+const { DumateAuthPlugin } = await import("../index.mjs")
+
+const AUTH = { access: "cookie:bce-sessionid=FAKE-ENTRY", metadata: { kind: "cookie", bceAccountId: ACCT, source: "manual" } }
+const jsonOK = () => new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } })
+/** 让微任务队列排空（setImmediate 不受 setTimeout mock 影响）。 */
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+const entryBody = (stream) => JSON.stringify({ model: "model-text", messages: [{ role: "user", content: "hi" }], stream })
+
+/** 插件入口给出的聊天 fetch；guard 是卡片开关的当前值。 */
+async function entryLoader({ guard, fetchImpl }) {
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const ctx = {
+      dumate: { deviceIdFor: async () => DEVICE },
+      magpie: { option: (provider, key) => (provider === "dumate" && key === "upstream_guard" ? guard : undefined) },
+    }
+    const plugin = await DumateAuthPlugin(ctx)
+    return (await plugin.auth.loader(async () => AUTH)).fetch
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+test("入口接线 · 默认关：上游拿到调用方的同一个 signal，Response 原对象交回", async () => {
+  const upstream = jsonOK()
+  const seen = []
+  const fetch = await entryLoader({
+    guard: undefined,
+    fetchImpl: async (url, init) => {
+      seen.push(init.signal)
+      return upstream
+    },
+  })
+  const controller = new AbortController()
+  const res = await fetch(CHAT_URL, { method: "POST", body: entryBody(true), signal: controller.signal })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0], controller.signal, "关着 = 不另起 controller")
+  assert.equal(res, upstream, "原对象，不包流")
+})
+
+test("入口接线 · 开关开（流式）：换插件自己的 signal 并跟随调用方；200 响应包一层，字节不变", async () => {
+  const upstream = jsonOK()
+  const seen = []
+  const fetch = await entryLoader({
+    guard: true,
+    fetchImpl: async (url, init) => {
+      seen.push(init.signal)
+      return upstream
+    },
+  })
+  const controller = new AbortController()
+  const res = await fetch(CHAT_URL, { method: "POST", body: entryBody(true), signal: controller.signal })
+  assert.notEqual(seen[0], controller.signal, "开着 = 插件自己的 controller")
+  assert.notEqual(res, upstream, "装了空闲看门狗")
+  assert.equal(await res.text(), '{"ok":true}', "字节不变")
+  assert.equal(seen[0].aborted, false)
+  controller.abort()
+  assert.equal(seen[0].aborted, true, "调用方取消要能传到上游")
+})
+
+test("入口接线 · 开关开（流式）：上游迟迟不回响应头，到默认 3 分钟主动断开 → 504", async (t) => {
+  const seen = []
+  const fetch = await entryLoader({
+    guard: true,
+    fetchImpl: (url, init) =>
+      new Promise((_, reject) => {
+        seen.push(init.signal)
+        init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), {
+          once: true,
+        })
+      }),
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const controller = new AbortController()
+  const pending = fetch(CHAT_URL, { method: "POST", body: entryBody(true), signal: controller.signal })
+  await settle()
+  assert.equal(seen.length, 1, "请求已发到上游")
+
+  t.mock.timers.tick(UPSTREAM_IDLE_MS - 1)
+  assert.equal(seen[0].aborted, false, "没到点不打断")
+  t.mock.timers.tick(1)
+  const res = await pending
+  assert.equal(seen[0].aborted, true, "到点真的断开上游连接")
+  assert.equal(controller.signal.aborted, false, "不动调用方自己的 signal")
+  assert.equal(res.status, 504)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "超时不杀账号")
+  const body = await res.json()
+  assert.equal(body.error.code, CODES.upstreamTimeout)
+  assert.match(body.error.message, /180 秒没有返回响应头/)
+})
+
+test("入口接线 · 开关开（非流式）：不设响应头看门狗，慢请求不受影响", async (t) => {
+  const seen = []
+  let release = null
+  const fetch = await entryLoader({
+    guard: true,
+    fetchImpl: (url, init) =>
+      new Promise((resolve) => {
+        seen.push(init.signal)
+        release = () => resolve(jsonOK())
+      }),
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const controller = new AbortController()
+  const pending = fetch(CHAT_URL, { method: "POST", body: entryBody(false), signal: controller.signal })
+  await settle()
+  assert.equal(typeof release, "function")
+
+  t.mock.timers.tick(UPSTREAM_IDLE_MS * 2)
+  assert.equal(seen[0].aborted, false, "非流式的响应头要等整轮生成完，和「慢」分不开，不打断")
+  release()
+  const res = await pending
+  assert.equal(res.status, 200)
+  assert.equal(await res.text(), '{"ok":true}')
 })
