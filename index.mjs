@@ -44,6 +44,7 @@ import { createConsoleApi, fetchUserInfo } from "./src/console-api.mjs"
 import { createTokenManager } from "./src/token.mjs"
 import { loadModels, outputLimitsOf, filterVisible } from "./src/models.mjs"
 import { createChatFetch } from "./src/chat.mjs"
+import { createRequestGate } from "./src/request-gate.mjs"
 import { credsOf, metadataOf, rawCredentialOf } from "./src/credential.mjs"
 import { CODES, errorResponse } from "./src/http.mjs"
 
@@ -178,6 +179,8 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
 
   // 模型输出上限索引：provider.models 成功后更新，chat 钳 max_tokens 用
   let outputLimits = new Map()
+  // 同账号同模型串行：(账号\0模型) → 车道。所有请求共用这一张表；开关关着时完全不经过它。
+  const requestGate = createRequestGate()
 
   // ── 登录收尾：先打 user/info 校验（redirect manual + Set-Cookie 合并重试）──
   async function finishLogin({ cookies, source, profileId = "", bceAccountId = "", displayName = "" }) {
@@ -333,6 +336,16 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             "开启后给聊天请求加看门狗：流式请求 3 分钟收不到响应头、或响应 3 分钟没有新数据时主动断开" +
             "（回 504 或在流里报错），不再无限等待、占着并发。正常的慢请求不受影响；" +
             "非流式请求只保护「已返回 200 但正文不来」的情况。",
+          default: false,
+        },
+        {
+          // 同账号同模型串行（opt-in）：默认关 = 聊天通道与以前完全一样（不排队、不包流）。
+          // 开着时见 src/request-gate.mjs。
+          key: "request_serial",
+          label: "同账号同模型串行",
+          description:
+            "开启后，同一账号的同一模型一次只向上游发一个请求，其余排队等待，相邻两个请求间隔不少于 6 秒，" +
+            "避免并发撞车触发 DuMate 的用户级限流（一罚 20~30 分钟）。并行的请求会依次进行而不是同时跑。",
           default: false,
         },
       ],
@@ -556,6 +569,9 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             getEvidenceLog: () => option("evidence_log"),
             // 上游挂起保护：默认关；每次请求现读，见 src/upstream-guard.mjs
             getUpstreamGuard: () => option("upstream_guard"),
+            // 同账号同模型串行：默认关；每次请求现读，见 src/request-gate.mjs
+            getRequestSerial: () => option("request_serial"),
+            requestGate,
           }),
         }
       },

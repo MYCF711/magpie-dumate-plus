@@ -58,9 +58,9 @@ test("九钩齐全 + 数据字段（icon/maxConcurrency/options）", async () =>
   assert.equal(typeof plugin["chat.headers"], "function")
   assert.ok(plugin.auth.icon?.startsWith("data:image/"))
   assert.ok(Number.isInteger(plugin.auth.maxConcurrency) && plugin.auth.maxConcurrency >= 1)
-  // 9 个：auto_tasks / risk_beacon / evidence_log / auto_draw / invite_mode /
-  //        cross_invite / show_all_models / device_mode / upstream_guard
-  assert.ok(Array.isArray(plugin.auth.options) && plugin.auth.options.length === 9)
+  // 10 个：auto_tasks / risk_beacon / evidence_log / auto_draw / invite_mode /
+  //        cross_invite / show_all_models / device_mode / upstream_guard / request_serial
+  assert.ok(Array.isArray(plugin.auth.options) && plugin.auth.options.length === 10)
   // 诊断开关必须在：默认关（零代价），且 key 稳定（用户可 `magpie settings` 直接改）
   const ev = plugin.auth.options.find((o) => o.key === "evidence_log")
   assert.ok(ev, "evidence_log 选项必须在")
@@ -102,6 +102,7 @@ test("options：七开关默认值 / 不设 top（规避宿主 top 区叠格）/
   assert.equal(byKey.show_all_models.default, false)
   assert.equal(byKey.device_mode.default, false, "默认 virtual（关=每账号独立虚拟设备）")
   assert.equal(byKey.upstream_guard.default, false, "挂起保护 opt-in：默认关 = 不加超时、不包流")
+  assert.equal(byKey.request_serial.default, false, "同账号同模型串行 opt-in：默认关 = 不排队、不包流")
   assert.match(byKey.cross_invite.description, /封号/, "互邀描述必须写明条款风险")
   assert.match(byKey.cross_invite.label, /互邀/)
   for (const o of plugin.auth.options) {

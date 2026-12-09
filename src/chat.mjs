@@ -25,6 +25,7 @@
 //   · WAF 拦截页 403：等 3 秒重发一次（登录失效 / 确定性 403 不重试）
 //   · 带工具定义的请求被 400/422 拒绝：工具定义修形后重发一次（src/tool-shape.mjs）
 //   · 上游挂起保护：opt-in 开关 upstream_guard（src/upstream-guard.mjs）
+//   · 同账号同模型串行：opt-in 开关 request_serial（src/request-gate.mjs）
 // 两处重发都只发生在上游明确拒绝、还没产生任何内容的时候（ERROR-CODES §5.4）。
 
 import { randomUUID, randomBytes } from "node:crypto"
@@ -44,6 +45,7 @@ import { tapSkeleton, appendEvidence, buildEvidenceEntry } from "./stop-evidence
 import { clampBodyNames } from "./name-clamp.mjs"
 import { UPSTREAM_IDLE_MS, guardResponseBody, isStreamingBody, raceForHeaders } from "./upstream-guard.mjs"
 import { fixToolShape, looksLikeToolShapeIssue } from "./tool-shape.mjs"
+import { releaseWhenConsumed } from "./request-gate.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 
@@ -263,13 +265,15 @@ function sleep(ms, signal) {
  *          deviceIdFor?:(creds:object)=>string|Promise<string>,
  *          getOutputLimit?:(model:string)=>number|undefined,
  *          getEvidenceLog?:()=>boolean, getEvidenceLogFile?:()=>string|undefined,
- *          getUpstreamGuard?:()=>boolean, idleMs?:number, wafRetryDelayMs?:number}} o
+ *          getUpstreamGuard?:()=>boolean, idleMs?:number, wafRetryDelayMs?:number,
+ *          getRequestSerial?:()=>boolean, requestGate?:{acquire:Function}}} o
  *   deviceIdFor：账号级设备解析（虚拟设备默认，index 注入）；优先于固定 deviceId。
  *   getEvidenceLogFile：日志落盘路径（可选）。生产不传 = 默认 `~/.cache/magpie/…`；
  *   测试必须显式指到临时目录 —— 否则跑一次测试就会删掉用户攒的真实样本
  *   （这个坑由报者 @Zey0829 在 issue #5 指出，2026-12-07T08:04）。
  *   getUpstreamGuard：上游挂起保护的开关，每次请求现读（默认关 = 不加任何超时、不包流）。
  *   idleMs / wafRetryDelayMs：看门狗与重发等待的时长，测试注入用。
+ *   getRequestSerial / requestGate：同账号同模型串行的开关与车道表（index 注入；默认关 = 不排队、不包流）。
  * @returns {(input:string|URL|Request, init?:object)=>Promise<Response>}
  */
 export function createChatFetch({
@@ -286,6 +290,8 @@ export function createChatFetch({
   getUpstreamGuard,
   idleMs = UPSTREAM_IDLE_MS,
   wafRetryDelayMs = WAF_RETRY_DELAY_MS,
+  getRequestSerial,
+  requestGate,
 } = {}) {
   return async function chatFetch(input, init = {}) {
     const req = input instanceof Request ? input : null
@@ -370,6 +376,15 @@ export function createChatFetch({
     // 实际发往上游的请求体：400 自愈重发后会被换成修过的那份（证据日志要记真正发出去的）
     let sentBody = finalBody
     const requestSignal = init?.signal ?? req?.signal
+    // 同账号同模型串行（opt-in）：车道键与模型级冷却同口径 (账号\0模型)。开关关着 = 不排队。
+    const laneKey = (() => {
+      try {
+        if (!requestGate || getRequestSerial?.() !== true) return ""
+      } catch {
+        return ""
+      }
+      return `${account || "default"}\0${modelOf(finalBody) || ""}`
+    })()
     // 每次请求现读开关（HOOKS 四之一：切换不重跑工厂）
     const guardOn = () => {
       try {
@@ -446,11 +461,28 @@ export function createChatFetch({
     }
 
     let res
+    // 串行车道：排到了才发。车道交出去之后由「响应被读完」负责放行；
+    // 没交出去的（非 200 响应、中途抛错）在下面的 catch / finally 里放。
+    let releaseLane = null
+    let laneHandedOff = false
+    /** 200 响应：等调用方读完才放下一个；其它响应立刻放、原对象交回。 */
+    const withLane = (response) => {
+      if (!releaseLane) return response
+      if (response?.status !== 200 || !response.body) {
+        releaseLane()
+        return response
+      }
+      laneHandedOff = true
+      return releaseWhenConsumed(response, releaseLane, { signal: requestSignal })
+    }
     try {
+      // 排队期间调用方取消 / 等太久，都沿用这里的出口落成 504
+      if (laneKey) releaseLane = await requestGate.acquire(laneKey, { signal: requestSignal })
       res = await forward(bearer)
       res = await retryWaf403(res)
       res = await retryToolShape(res)
     } catch (e) {
+      releaseLane?.()
       if (e?.name === "TimeoutError" || e?.name === "AbortError") {
         return errorResponse(`DuMate 网关等待超时：${e?.message ?? e}`, 504, CODES.upstreamTimeout, { signIn: "kept" })
       }
@@ -557,22 +589,27 @@ export function createChatFetch({
       return new Response(JSON.stringify(scrubbed), { status: r.status, statusText: r.statusText, headers })
     }
 
-    // ── 网关 401：清缓存 + 换新 token 重试一次；仍 401 → signIn expired ──
-    if (res.status === 401) {
-      tokenManager.invalidate(c)
-      try {
-        const fresh = await tokenManager.getBearer(c)
-        let retried = await forward(fresh)
-        if (retried.status === 401) return withSignIn(retried, "expired")
-        retried = await retryWaf403(retried, fresh)
-        retried = await retryToolShape(retried, fresh)
-        return finalizeUpstream(retried)
-      } catch {
-        return withSignIn(res, "expired")
+    try {
+      // ── 网关 401：清缓存 + 换新 token 重试一次；仍 401 → signIn expired ──
+      if (res.status === 401) {
+        tokenManager.invalidate(c)
+        try {
+          const fresh = await tokenManager.getBearer(c)
+          let retried = await forward(fresh)
+          if (retried.status === 401) return withLane(withSignIn(retried, "expired"))
+          retried = await retryWaf403(retried, fresh)
+          retried = await retryToolShape(retried, fresh)
+          return withLane(await finalizeUpstream(retried))
+        } catch {
+          return withLane(withSignIn(res, "expired"))
+        }
       }
-    }
 
-    return finalizeUpstream(res)
+      return withLane(await finalizeUpstream(res))
+    } finally {
+      // 车道没交出去（非 200 响应，或中途抛错）就在这里放掉；交出去的由流结束时放
+      if (releaseLane && !laneHandedOff) releaseLane()
+    }
   }
 }
 
