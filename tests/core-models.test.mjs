@@ -192,9 +192,9 @@ test("knownChatIds：快照 ∪ 元数据 ∪ model-text；内部 id 不进", ()
   assert.equal(ids.has("glm-54"), true)
   assert.equal(ids.has("model-routing"), false)
   assert.equal(ids.has("deepseek-v41-flash"), true)
-  // 快照未收录的新聊天模型：显式白名单
-  assert.equal(ids.has("gpt-6-1-sol"), true)
-  assert.equal(ids.has("gpt-6-2-astra"), true)
+  // 快照未收录的新聊天模型：显式白名单（2026-12-09 上游把 gpt-6 改名为 BG-*）
+  assert.equal(ids.has("BG-6.1-S"), true)
+  assert.equal(ids.has("BG-6.2-A"), true)
   assert.equal(ids.has("minimax-m4"), true)
   assert.equal(ids.has("glm-54"), true)
   assert.equal(ids.has("qwen4-max"), true)
@@ -216,20 +216,20 @@ test("白名单：minimax-m4 / glm-54 / qwen4-max 在 live 出现即列入（无
   assert.equal(models["qwen4-max"].reasoning, true)
 })
 
-test("白名单：gpt-6-1-sol / gpt-6-2-astra 在 live 出现即列入（limit 以 live 为准）", async () => {
+test("白名单：BG-6.1-S / BG-6.2-A 在 live 出现即列入（limit 以 live 为准）", async () => {
   const f = mockFetch([liveRes([
-    row("gpt-6-1-sol", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
-    row("gpt-6-2-astra", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
+    row("BG-6.1-S", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
+    row("BG-6.2-A", { input: 1_050_000, output: 128_000, modalities: ["text", "image"] }),
   ])])
   const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
-  assert.ok(models["gpt-6-1-sol"])
-  assert.ok(models["gpt-6-2-astra"])
-  assert.equal(models["gpt-6-1-sol"].limit.context, 1_050_000)
-  assert.equal(models["gpt-6-1-sol"].capabilities.input.image, true)
-  // 思考档位：gpt-6 声明 low/high/max，reasoning 显式 true
-  assert.equal(models["gpt-6-1-sol"].reasoning, true)
-  assert.deepEqual(Object.keys(models["gpt-6-1-sol"].variants), ["low", "high", "max"])
-  assert.deepEqual(Object.keys(models["gpt-6-2-astra"].variants), ["low", "high", "max"])
+  assert.ok(models["BG-6.1-S"])
+  assert.ok(models["BG-6.2-A"])
+  assert.equal(models["BG-6.1-S"].limit.context, 1_050_000)
+  assert.equal(models["BG-6.1-S"].capabilities.input.image, true)
+  // 思考档位：BG-6 系列沿用 low/high/max，reasoning 显式 true
+  assert.equal(models["BG-6.1-S"].reasoning, true)
+  assert.deepEqual(Object.keys(models["BG-6.1-S"].variants), ["low", "high", "max"])
+  assert.deepEqual(Object.keys(models["BG-6.2-A"].variants), ["low", "high", "max"])
 })
 
 test("outputLimitsOf：正整数 output 索引", () => {
@@ -248,31 +248,30 @@ test("outputLimitsOf：正整数 output 索引", () => {
 // 免得下次有人照着 issue 改一处不影响行为的常量，然后以为修好了。
 
 test("issue #9：VARIANTS_BY_ID 不是可见性闸门 —— 只决定 variants / reasoning", () => {
-  const entry = liveEntryOf(row("gpt-6-1-sol"), {}, {})
+  const entry = liveEntryOf(row("BG-6.1-S"), {}, {})
   assert.ok(entry, "live 行合法就必须成条目，与档位表无关")
   // 档位表提供的只有这两个字段
   assert.deepEqual(Object.keys(entry.variants ?? {}), ["low", "high", "max"])
   assert.equal(entry.reasoning, true)
   // 其余全部来自 live 行
-  assert.equal(entry.id, "gpt-6-1-sol")
+  assert.equal(entry.id, "BG-6.1-S")
   assert.equal(entry.limit.context, 1_000_000)
 })
 
 test("issue #9：从 VARIANTS_BY_ID 摘掉 id 之后，模型依然出现在目录里（这就是改错地方）", async () => {
-  // 用快照里不存在的 id 模拟「档位表里没有它」的情形：gpt-6-sol 不在 VARIANTS_BY_ID，
-  // 也不在快照里，只有 EXTRA_CHAT_IDS / live 能把它带进来 —— 结果照样列出来。
-  const f = mockFetch([liveRes([row("gpt-6-1-sol"), row("gpt-6-2-astra")])])
+  // BG-6.2-S / BG-6-S 不在档位表，也不在快照里，只有 EXTRA_CHAT_IDS / live 能带进来。
+  const f = mockFetch([liveRes([row("BG-6.2-S"), row("BG-6-S")])])
   const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
-  assert.ok(models["gpt-6-1-sol"], "档位表不是可见性来源；移除它不会让模型从选择器消失")
-  assert.ok(models["gpt-6-2-astra"])
+  assert.ok(models["BG-6.2-S"], "档位表不是可见性来源；移除它不会让模型从选择器消失")
+  assert.ok(models["BG-6-S"])
 })
 
 test("issue #9：上游撤掉模型时目录自动不再列出（live 是存在性权威）", async () => {
   // 这是「上游确实撤了」时应有的行为，不需要插件维护一份下架名单。
   const f = mockFetch([liveRes([row("deepseek-v41-flash")])])
   const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
-  assert.equal(models["gpt-6-1-sol"], undefined, "live 里没有就不许出现 —— 撤掉是自动生效的")
-  assert.equal(models["gpt-6-2-astra"], undefined)
+  assert.equal(models["BG-6.1-S"], undefined, "live 里没有就不许出现 —— 撤掉是自动生效的")
+  assert.equal(models["BG-6.2-A"], undefined)
   assert.ok(models["deepseek-v41-flash"])
 })
 
@@ -280,7 +279,7 @@ test("issue #9：目录接口整体失败回快照时，也不会凭空列出这
   // 快照 asOf 2026-11-13 未收录它们（models.default.json 里没有），所以兜底路径也不列。
   const f = mockFetch([new TypeError("net down")])
   const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
-  assert.equal(models["gpt-6-1-sol"], undefined, "快照兜底不许出现未被快照收录的 id")
-  assert.equal(models["gpt-6-2-astra"], undefined)
+  assert.equal(models["BG-6.1-S"], undefined, "快照兜底不许出现未被快照收录的 id")
+  assert.equal(models["BG-6.2-A"], undefined)
   assert.ok(models["deepseek-v41-flash"], "快照里的模型该照常保留")
 })

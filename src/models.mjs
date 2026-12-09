@@ -58,11 +58,15 @@ const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in|�
 const positive = (n) => Number.isSafeInteger(n) && n > 0
 const V41 = "deepseek-v41-flash"
 const V41_VARIANTS = { none: {}, low: {}, high: {}, max: {} }
-/** gpt-6 实测接受 reasoning_effort（2026-12-02：max 明显生效）；声明档位给客户端。 */
+/** gpt-6 实测接受 reasoning_effort（2026-12-02：max 明显生效）；声明档位给客户端。
+ *  2026-12-09 上游把 gpt-6 系列改名为 BG-*，新 id 沿用同一档位。 */
 const GPT6_VARIANTS = { low: {}, high: {}, max: {} }
 const VARIANTS_BY_ID = {
   "gpt-6-1-sol": GPT6_VARIANTS,
   "gpt-6-2-astra": GPT6_VARIANTS,
+  "BG-6.1-S": GPT6_VARIANTS,
+  "BG-6.2-A": GPT6_VARIANTS,
+  "BG-6.2-S": GPT6_VARIANTS,
 }
 
 function isInternal(id) {
@@ -163,17 +167,19 @@ export function liveEntryOf(row, metaById, snapshotById) {
 
 /**
  * 快照未覆盖、但已确认是聊天模型的 id（显式白名单）。
- * gpt-6-1-sol / gpt-6-2-astra：2026-12-02 live 目录实测存在（issue #1 复现模型）；
- * minimax-m4 / glm-54 / qwen4-max 等：2026-12-07 live /models 与客户端 opencode.json 实测存在。
- * 快照 asOf 2026-11-13 未收录；元数据（limit/模态）仍以 live 为准。
+ * 2026-12-09 上游把 gpt-6/5-6 系列改名为 BG-*（旧 id 已返回 404，不再列出）：
+ *   BG-6.1-S=gpt-6-1-sol、BG-6.2-A=gpt-6-2-astra、BG-6-S=gpt-6-sol、
+ *   BG-6-A=gpt-6-astra、BG-6.2-S=gpt-6-2-sol、BG-5.6-S/T=gpt-5-6-sol/terra。
+ * minimax-m4 / glm-54 / qwen4-max 等：2026-12-07 live /models 实测存在。
  */
 const EXTRA_CHAT_IDS = [
-  "gpt-6-1-sol",
-  "gpt-6-2-astra",
-  "gpt-6-sol",
-  "gpt-6-astra",
-  "gpt-5-6-sol",
-  "gpt-5-6-terra",
+  "BG-6.1-S",
+  "BG-6.2-A",
+  "BG-6-S",
+  "BG-6-A",
+  "BG-6.2-S",
+  "BG-5.6-S",
+  "BG-5.6-T",
   "minimax-m4",
   "glm-54",
   "qwen4-max",
@@ -195,9 +201,9 @@ export function knownChatIds(metaById) {
 /**
  * 默认可见性（用户 2026-12-01 裁定）：以下默认不列，show_all_models 开启才列——
  *   ① 搭子自动路由 dm-auto-model/*；② 文心 ernie-*；③ 200K 上下文档；
- *   ④ 旧代 gpt-5-6-sol / gpt-5-6-terra（基本不会选）。
+ *   ④ 旧代 BG-5.6-S / BG-5.6-T（原 gpt-5-6-sol/terra，基本不会选）。
  */
-const DEFAULT_HIDDEN_IDS = new Set(["gpt-5-6-sol", "gpt-5-6-terra", "model-text"])
+const DEFAULT_HIDDEN_IDS = new Set(["BG-5.6-S", "BG-5.6-T", "model-text"])
 export function isDefaultVisible(id, context) {
   if (DEFAULT_HIDDEN_IDS.has(id)) return false
   if (/^dm-auto-model\//.test(id)) return false
