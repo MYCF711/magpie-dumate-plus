@@ -60,14 +60,14 @@ test("真实 live 目录形状（56 行）下新模型不被 knownChatIds 挡掉
   // 用一份真实抓到的 /models 形状（只留 id/limit/modalities/thinking），
   // 而不是作者手写的 3 行 fixture：以后上游再加模型，这条能继续当哨兵。
   const realLiveIds = [
-    "glm-54", "gpt-6-sol", "gpt-6-astra", "qwen4-max", "minimax-m4",
-    "gpt-6-1-sol", "gpt-6-2-astra", "ernie-v55-flash-preview", "doubao-seed-2-1-lite",
+    "glm-54", "BG-6-S", "BG-6-A", "qwen4-max", "minimax-m4",
+    "BG-6.1-S", "BG-6.2-A", "ernie-v55-flash-preview", "doubao-seed-2-1-lite",
     "deepseek-v41-flash", "kimi-k3", // 对照：快照里本来就有
   ]
   const snap = { glm: 1_000_000, gpt6: 1_050_000, qwen: 983_000, mini: 1_000_000, ernie: 1_024_000, doubao: 200_000 }
   const limitFor = (id) =>
     id === "qwen4-max" ? snap.qwen
-      : id.startsWith("gpt-6") ? snap.gpt6
+      : id.startsWith("BG-6") ? snap.gpt6
         : id === "ernie-v55-flash-preview" ? snap.ernie
           : id === "doubao-seed-2-1-lite" ? snap.doubao
             : snap.glm
