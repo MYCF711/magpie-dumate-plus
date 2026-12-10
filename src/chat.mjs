@@ -451,6 +451,16 @@ export function createChatFetch({
         return first
       }
       if (!looksLikeToolShapeIssue(text)) return first
+      // PR 自述「且请求带工具定义时」才重发 —— 没有 tools 就不该走这条路，
+      // 否则光是删 parallel_tool_calls 也能凑出 changed，让无工具请求白撞一次上游。
+      let hasTools = false
+      try {
+        const parsed = JSON.parse(sentBody)
+        hasTools = Array.isArray(parsed?.tools) && parsed.tools.length > 0
+      } catch {
+        hasTools = false
+      }
+      if (!hasTools) return first
       const fixed = fixToolShape(sentBody)
       if (!fixed.changed) return first
       dropBody(first)

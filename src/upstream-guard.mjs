@@ -272,7 +272,11 @@ export async function guardResponseBody(res, { idleMs, sse = false, signal } = {
     budget.settle()
     if (result.done) return replay(res, held, null)
     held.push(result.value)
-    if (detector.push(result.value)) break
+    if (detector.push(result.value)) {
+      // 首个真实数据到了：TTFB 那段等待不该吃掉后续块的空闲预算。
+      budget.reset()
+      break
+    }
   }
 
   return passThrough(res, { reader, guarded, detector, budget, idleMs, held, signal })

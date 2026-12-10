@@ -34,12 +34,14 @@ function queueTimeoutError(maxWaitMs) {
   return error
 }
 
+// 注意：**不要**对车道里的定时器调 unref()。
+// 排队的等待只由这些定时器撑着；unref 掉之后事件循环认为没活可干，
+// 会提前收尾 —— 在 Linux CI 上表现为「Promise resolution is still pending but
+// the event loop has already resolved」，整批排队/间隔用例 cancelledByParent。
+// 这些定时器都是短命且一定会被清掉的（放行 / 取消 / 超时都会 clearTimer），
+// 留着 ref 不会把进程吊住。
 function unref(timer) {
-  try {
-    timer?.unref?.()
-  } catch {
-    // 不是可 unref 的句柄（比如测试里的 mock timer）
-  }
+  void timer
 }
 
 /**

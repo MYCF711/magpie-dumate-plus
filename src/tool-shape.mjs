@@ -151,21 +151,30 @@ export function fixToolShape(bodyText) {
     }
   }
 
-  // ③ 这些后端不认 parallel_tool_calls
-  if (body.parallel_tool_calls !== undefined) {
+  // ③ 这些后端不认 parallel_tool_calls —— 但它是 OpenAI 合法字段，
+  //    只有前面真的改了工具形状（=上游确实卡在工具定义上）才顺手去掉，
+  //    否则单独删它会把一个本来合规的请求改成违背后的重发。
+  if (body.parallel_tool_calls !== undefined && changed) {
     delete body.parallel_tool_calls
-    changed = true
   }
 
   return changed ? { text: JSON.stringify(body), changed: true } : { text: bodyText, changed: false }
 }
 
-const TOOL_SHAPE_HINT = /tool|function|parameters|schema|malformed|invalid[ _-]?argument|invalid request|工具|参数/i
+// 只有「点名工具 / 参数形状」的措辞才算。刻意不收裸 `invalid request` ——
+// 上下文超长、max_tokens 过大、请求超时都是 invalid_request，重发只会白扣一次积分。
+const TOOL_SHAPE_HINT = /tool_call|tool_choice|parallel_tool_calls|tools\.|tools\[|function\.|parameters|properties|jsonschema|json schema|schema|malformed|invalid[ _-]?argument|工具参数|工具定义/i
+
+// 明确是业务 / 预算 / 风控的问题：命中就不重发，哪怕同一句话里也提到了 parameters。
+const NOT_TOOL_SHAPE = /context[ _-]?length|context[ _-]?window|maximum context|too many tokens|max_tokens|token limit|余额不足|积分不足|quota|rate[ _-]?limit|too many requests|audit|content[ _-]?filter|风控|敏感|超时|timeout|timed out|model.{0,12}not.{0,12}(found|exist)/i
 
 /**
  * 上游的 400/422 文案看起来和工具定义 / 请求形状有关。
- * 内容风控（AuditFailed、「暂时无法回答」）这类不沾边的不重发 —— 重发也是白搭。
+ * 内容风控（AuditFailed、「暂时无法回答」）与预算 / 超时这类业务错误不重发 —— 重发也是白搭。
  */
 export function looksLikeToolShapeIssue(text) {
-  return TOOL_SHAPE_HINT.test(String(text ?? ""))
+  const value = String(text ?? "")
+  if (!value) return false
+  if (NOT_TOOL_SHAPE.test(value)) return false
+  return TOOL_SHAPE_HINT.test(value)
 }
