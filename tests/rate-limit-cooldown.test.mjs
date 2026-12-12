@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url"
 import assert from "node:assert/strict"
 
 import { retryAfter } from "../src/http.mjs"
-import { rewriteRefusal, classifyRefusal } from "../src/status.mjs"
+import { rewriteRefusal, classifyRefusal, nameModelOn429 } from "../src/status.mjs"
 
 /** 真实抓到的上游 429 响应形状（2026-12-06）。 */
 const REAL_429_BODY = JSON.stringify({
@@ -120,7 +120,142 @@ test("chat.mjs 的 finalizeUpstream 必须把 429 也送进 rewriteRefusal", () 
   const src = readFileSync(root + "src/chat.mjs", "utf8")
   assert.match(
     src,
-    /r\.status === 429\)\s*return rewriteRefusal\(r\)/,
+    /r\.status === 429\)\s*return\s+nameModelOn429\(await rewriteRefusal\(r\)/,
     "finalizeUpstream 里缺 429 分支 —— 上游冷却时长传不出去",
   )
 })
+
+// ── ⑤ 模型级隔离：429 的错误体必须点名本次模型（宿主靠这个换 rest 键） ────
+//
+// 事故（2026-12-07 本机实测）：`glm-54` 撞一次上游 429，`limit-notices.json` 里
+// 三个账号**全部**被锁到 30 分钟后（键只有 `dumate@<accountId>`，不带模型名），
+// 于是同账号本来还有额度的 `dm-auto-model/text.L0` / `qwen38-flash` 在 4~42ms 内
+// 被**本地**秒拒，一次都没发给百度。而官方桌面客户端同账号同时段一直是 200
+// —— 百度是**分模型/分通道**限流的，连坐是宿主 rest 键的粒度造成的。
+//
+// 修法依据宿主源码 `internal/gateway/routing.go`（不是猜测）：
+//   func modelNamed(c, why, body) → 只看错误体里有没有出现本次请求的模型名
+//   if modelLimitedBy(c, why, header, body) { id = c.restID() }  // 账号+模型
+// 上游原文 `user_rate_limit_exceeded. 用户级限流` 不含模型名，所以点进去即可。
+
+test("429 改写后必须点名本次模型（宿主 modelNamed 的判据）", async () => {
+  const out = await nameModelOn429(
+    await rewriteRefusal(real429({ "guard-retry-after-ms": "1215768" })),
+    "glm-54",
+  )
+  const text = await out.text()
+  assert.match(text, /模型 glm-54 触发限流/, "错误体里必须出现本次模型名")
+})
+
+test("点名之后状态码仍是 429，retry-after 一个不许丢", async () => {
+  const out = await nameModelOn429(
+    await rewriteRefusal(real429({ "guard-retry-after-ms": "1215768" })),
+    "glm-54",
+  )
+  assert.equal(out.status, 429, "改成 404 会让宿主落进 failOther：不再走 rateRest，也不认 retry-after")
+  assert.equal(out.headers.get("retry-after"), "1216", "冷却时长必须透传")
+  assert.equal(out.headers.get("x-magpie-vendor-status"), "429", "原始状态码仍要留痕")
+})
+
+test("上游原文必须完整保留（ERROR-CODES R7）", async () => {
+  const out = await nameModelOn429(await rewriteRefusal(real429()), "minimax-m4")
+  const text = await out.text()
+  assert.match(text, /user_rate_limit_exceeded/, "上游 code 不许丢")
+  assert.match(text, /用户级限流/, "上游 message 不许丢")
+})
+
+test("模型名带 provider 前缀时写成裸名（宿主会剥前缀）", async () => {
+  const out = await nameModelOn429(await rewriteRefusal(real429()), "dumate/qwen38-flash")
+  const text = await out.text()
+  assert.match(text, /模型 qwen38-flash 触发限流/)
+  assert.doesNotMatch(text, /模型 dumate\/qwen38-flash/, "带斜杠的全名宿主匹配不到")
+})
+
+test("幂等：同一条 429 再改一次不许叠第二遍前缀", async () => {
+  const once = await nameModelOn429(await rewriteRefusal(real429()), "glm-54")
+  const twice = await nameModelOn429(once, "glm-54")
+  const text = await twice.text()
+  assert.equal((text.match(/模型 glm-54 触发限流/g) || []).length, 1, "应当只出现一次")
+  assert.equal(twice.status, 429)
+})
+
+test("非 429 不许动（404 的「模型不存在」语义不能被污染）", async () => {
+  const notFound = new Response(JSON.stringify({ error: { message: "no such model" } }), { status: 404 })
+  const out = await nameModelOn429(notFound, "glm-54")
+  assert.equal(out.status, 404)
+  assert.equal(await out.text(), JSON.stringify({ error: { message: "no such model" } }))
+})
+
+test("没有模型名时原样返回（不许写成「模型  触发限流」）", async () => {
+  const res = await rewriteRefusal(real429())
+  const expected = await res.clone().text()
+  for (const model of ["", null, undefined, "/"]) {
+    const out = await nameModelOn429(res, model)
+    assert.equal(out.status, 429)
+    assert.equal(await out.clone().text(), expected, `model=${JSON.stringify(model)} 时不该改写`)
+  }
+})
+
+test("非 JSON 的 429 体不许弄坏（读不出来就原样交回）", async () => {
+  const html = new Response("<html>rate limited</html>", {
+    status: 429,
+    headers: { "retry-after": "60", "content-type": "text/html" },
+  })
+  const out = await nameModelOn429(html, "glm-54")
+  assert.equal(out.status, 429)
+  assert.equal(out.headers.get("retry-after"), "60")
+  assert.equal(await out.text(), "<html>rate limited</html>")
+})
+
+test("错误体里没有 error 对象时原样交回", async () => {
+  const bare = new Response(JSON.stringify({ message: "too many requests" }), { status: 429 })
+  const out = await nameModelOn429(bare, "glm-54")
+  assert.equal(await out.text(), JSON.stringify({ message: "too many requests" }))
+})
+
+test("TPM 型 429（另一种上游形状）同样点名", async () => {
+  const tpm = new Response(
+    JSON.stringify({
+      error: { code: "tpm_rate_limit_exceeded", message: "Rate limit reached for TPM", type: "rate_limit_exceeded" },
+      id: "as-0nz53uu80a",
+    }),
+    { status: 429, headers: { "guard-retry-after-ms": "30000" } },
+  )
+  const out = await nameModelOn429(await rewriteRefusal(tpm), "deepseek-v4-pro")
+  const text = await out.text()
+  assert.match(text, /模型 deepseek-v4-pro 触发限流/)
+  assert.match(text, /Rate limit reached for TPM/, "原文保留")
+  assert.equal(out.headers.get("retry-after"), "30")
+})
+
+test("改完仍然是合法 JSON，宿主读得出来", async () => {
+  const out = await nameModelOn429(await rewriteRefusal(real429()), "glm-54")
+  const body = JSON.parse(await out.text())
+  assert.equal(body.error.code, "user_rate_limit_exceeded", "code 不许被挪走")
+  assert.equal(body.error.type, "rate_limit_exceeded")
+  assert.equal(body.gd_id, "gd-p06rt7b9o9", "上游的追踪 id 也要留着")
+})
+
+test("不许新增 404 出口：模型级隔离靠点名，不靠改状态码（ERROR-CODES R4）", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url))
+  const src = readFileSync(root + "src/status.mjs", "utf8")
+  const fn = src.slice(src.indexOf("export async function nameModelOn429"))
+  assert.doesNotMatch(fn, /status:\s*404/, "nameModelOn429 里出现 404 就违反 R4")
+  assert.doesNotMatch(fn, /modelNotFound|model_not_found/, "限流不许冒充「模型不存在」")
+})
+
+test("chat.mjs 必须把 429 接进 nameModelOn429（否则 ⑤ 全白搭）", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url))
+  const src = readFileSync(root + "src/chat.mjs", "utf8")
+  assert.match(
+    src,
+    /import \{[^}]*nameModelOn429[^}]*\} from "\.\/status\.mjs"/,
+    "chat.mjs 没有引入 nameModelOn429",
+  )
+  assert.match(
+    src,
+    /nameModelOn429\(await rewriteRefusal\(r\),\s*modelOf\(finalBody\)/,
+    "必须先 rewriteRefusal（算好 retry-after）再点名，顺序反了冷却时长就丢",
+  )
+})
+

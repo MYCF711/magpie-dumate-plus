@@ -31,7 +31,7 @@ import {
   IMAGE_FETCH_TIMEOUT_MS,
 } from "./context.mjs"
 import { CODES, errorResponse } from "./http.mjs"
-import { rewriteRefusal } from "./status.mjs"
+import { rewriteRefusal, nameModelOn429 } from "./status.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
 import { scrubThinkJSON, scrubThinkSSE } from "./think-scrub.mjs"
 import { tapSkeleton, appendEvidence, buildEvidenceEntry } from "./stop-evidence-log.mjs"
@@ -357,7 +357,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
       // 429 也要过一遍：不是为了改状态，而是把上游要求的冷却时长写进 `retry-after`。
       // 2026-12-06 实测：上游给的是自定义头 `guard-retry-after-ms: 1215768`（≈20.3 分钟），
       // 标准头没有。不转出去，宿主只能用默认短冷却 → 「被限流 · 排在最后」反复循环。
-      if (r.status === 429) return rewriteRefusal(r)
+      //
+      // 之后再过一遍 nameModelOn429：上游的 429 文案不含模型名（`用户级限流`），
+      // 宿主会因此锁掉整个账号；把模型名点进错误体，宿主的 modelNamed() 就把 rest 键
+      // 换成「账号 + 模型」，同账号其它模型继续可用（百度是分通道限流的）。
+      // 顺序很关键：**必须在 rewriteRefusal 之后** —— 那时 `retry-after` 才算好。
+      if (r.status === 429) return nameModelOn429(await rewriteRefusal(r), modelOf(finalBody) || "")
 
       const ct = r.headers.get("content-type") ?? ""
       const isSse = r.body && /text\/event-stream/i.test(ct)
