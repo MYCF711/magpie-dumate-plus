@@ -205,3 +205,62 @@ export async function rewriteRefusal(res) {
     headers,
   })
 }
+
+/**
+ * 把 429 的错误体改写成「点名本次模型」的版本，让宿主只搁置这一个模型。
+ *
+ * 依据：宿主的 `internal/gateway/routing.go` 里，429 先落 `failRate`，随后
+ * `modelLimitedBy()` → `modelNamed()` 决定 rest 键用 `c.restKey()`（整个账号）
+ * 还是 `c.restID()`（账号 + 模型）。而 `modelNamed()` 只看一件事 —— **错误体里
+ * 有没有出现当前请求的模型名**（`namesModel()` 按独立 token 匹配，带 `dumate/`
+ * 前缀时会剥到裸名）。百度搭子的 429 原文是
+ * `{"error":{"code":"user_rate_limit_exceeded","message":"user_rate_limit_exceeded. 用户级限流"}}`，
+ * 不含模型名，于是单个模型被限流会把同账号**所有**模型一起锁进 `guard-retry-after-ms`
+ * 的 30 分钟（2026-12-07 本机实测：`glm-54` 撞一次 429，`dm-auto-model/text.L0`
+ * 与 `qwen38-flash` 随后都在 4~42ms 内被本地秒拒，而上游其实仍有额度）。
+ *
+ * 为什么不改成 404（PR #11 第一版的做法）：宿主判「模型不可用」用的是
+ * `unservedWords && !quotaWords && !refusedWords`，限流文案必然命中 `quotaWords`
+ * （含 `限流|rate.?limit|频率`），404 只会落进 `failOther` —— 既不再走 `rateRest()`，
+ * 又丢掉 `retry-after`（退化成默认短退避、到点继续撞上游），还违反 ERROR-CODES R4。
+ *
+ * 所以这里**只加前缀**：状态码、`retry-after`、其余头一律不动；非 429 / 非 JSON /
+ * 读不到体 / 没有模型名 / 原文已经点过名 —— 全部原样返回（R7 保留上游原文）。
+ * 流式响应不受影响：429 的错误体本来就是一次性 JSON，且只读 `clone()`。
+ *
+ * @param {Response} res 已过 `rewriteRefusal` 的响应（`retry-after` 已算好）
+ * @param {string} model 本次请求的模型名；带 `/` 时取最后一段，与宿主剥前缀的行为一致
+ */
+export async function nameModelOn429(res, model) {
+  if (!res || res.status !== 429) return res
+  // 宿主拿裸名比对（`vendor/model` 会被它剥成 `model`），这里同样只写裸名，
+  // 两种形态都能命中；写成带 `/` 的全名反而匹配不上（token 里没有斜杠）。
+  const bare = String(model ?? "").slice(String(model ?? "").lastIndexOf("/") + 1).trim()
+  if (!bare) return res
+
+  let body
+  try {
+    body = JSON.parse(await res.clone().text())
+  } catch {
+    return res // 不是 JSON 或流已被消费：不改，交给宿主按账号级处理
+  }
+  const err = body?.error
+  if (!err || typeof err !== "object" || Array.isArray(err)) return res
+
+  const original = String(err.message ?? err.msg ?? err.detail ?? "").trim()
+  // 幂等：已经点过名就原样交回，别叠第二遍
+  if (original.toLowerCase().includes(bare.toLowerCase())) return res
+
+  const secs = Number(res.headers.get("retry-after"))
+  const wait = Number.isFinite(secs) && secs > 0 ? `约 ${Math.round(secs)} 秒后恢复` : "稍后恢复"
+  err.message = `模型 ${bare} 触发限流：${original || "上游限流"}（${wait}，同账号其它模型不受影响）`
+
+  const headers = new Headers(res.headers)
+  headers.delete("content-length") // 体变了，旧的长度声明不再成立
+  headers.delete("content-encoding")
+  return new Response(JSON.stringify(body), {
+    status: res.status, // ← 保持 429，宿主才继续走 rateRest 并认 retry-after
+    statusText: res.statusText,
+    headers, // ← retry-after 原样带出去
+  })
+}
