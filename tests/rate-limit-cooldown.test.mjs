@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url"
 import assert from "node:assert/strict"
 
 import { retryAfter } from "../src/http.mjs"
-import { rewriteRefusal, classifyRefusal, nameModelOn429 } from "../src/status.mjs"
+import { rewriteRefusal, classifyRefusal, nameModelOn429, mentionsModelToken } from "../src/status.mjs"
 
 /** 真实抓到的上游 429 响应形状（2026-12-06）。 */
 const REAL_429_BODY = JSON.stringify({
@@ -259,3 +259,40 @@ test("chat.mjs 必须把 429 接进 nameModelOn429（否则 ⑤ 全白搭）", (
   )
 })
 
+
+// ── ⑥ 维护者补充（PR #11 合入后）：幂等判据必须与宿主 namesModel 同为「完整 token」 ──
+// 原实现用 includes(bare)：原文写「glm-540 通道拥堵」时会被当成已点名而不改写；
+// 但宿主 namesModel 按 token 边界比对，glm-54 在 glm-540 里**不命中** → 仍然锁整个账号。
+test("维护者补充：原文里的 glm-540 不能算已点名 glm-54（子串陷阱）", async () => {
+  const res = new Response(
+    JSON.stringify({ error: { code: "user_rate_limit_exceeded", message: "通道 glm-540 拥堵" } }),
+    { status: 429, headers: { "guard-retry-after-ms": "60000", "content-type": "application/json" } },
+  )
+  const out = await nameModelOn429(await rewriteRefusal(res), "glm-54")
+  const text = await out.text()
+  assert.match(text, /模型 glm-54 触发限流/, "子串 glm-540 不该让点名被跳过 —— 宿主 namesModel 同样不命中")
+  assert.match(text, /通道 glm-540 拥堵/, "上游原文仍要保留")
+  assert.equal(out.status, 429)
+  assert.equal(out.headers.get("retry-after"), "60")
+})
+
+test("维护者补充：已经以完整 token 点名（glm-54 通道）时仍然幂等", async () => {
+  const res = new Response(
+    JSON.stringify({ error: { code: "user_rate_limit_exceeded", message: "通道 glm-54 拥堵" } }),
+    { status: 429, headers: { "guard-retry-after-ms": "60000", "content-type": "application/json" } },
+  )
+  const out = await nameModelOn429(await rewriteRefusal(res), "glm-54")
+  const text = await out.text()
+  assert.doesNotMatch(text, /触发限流/, "已点名就不叠第二遍")
+  assert.equal(text, JSON.stringify({ error: { code: "user_rate_limit_exceeded", message: "通道 glm-54 拥堵" } }))
+})
+
+test("维护者补充：mentionsModelToken 的边界与宿主 namesModel 一致", () => {
+  assert.equal(mentionsModelToken("模型 glm-54 触发限流", "glm-54"), true)
+  assert.equal(mentionsModelToken("通道 glm-54. 拥堵", "glm-54"), true) // 句末点号算边界
+  assert.equal(mentionsModelToken("通道 glm-540 拥堵", "glm-54"), false) // 后面接 id 字符
+  assert.equal(mentionsModelToken("xmodel-glm-54 拥堵", "glm-54"), false) // 前面接 id 字符
+  assert.equal(mentionsModelToken("provider:glm-54 拥堵", "glm-54"), false) // 宿主：`:` 后接 id 字符时不算
+  assert.equal(mentionsModelToken("模型 QWEN38-FLASH 触发限流", "qwen38-flash"), true)
+  assert.equal(mentionsModelToken("", "glm-54"), false)
+})

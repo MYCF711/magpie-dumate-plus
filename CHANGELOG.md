@@ -3,6 +3,42 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.38
+
+### 429 只搁置被限流的那个模型：错误体点名模型（PR #11，@Lyotoc）
+
+现场：一个账号里只有 `glm-54` 撞上游 429，但 `limit-notices.json` 里三个账号全被锁到 30 分钟，
+同账号还有额度的 `dm-auto-model/text.L0`、`qwen38-flash` 随后都被本地秒拒（4~42ms），一次都没发给百度。
+
+真因：宿主按「账号」记 rest，只有 `modelNamed()` 命中时才把 rest 键换成「账号+模型」；
+而百度 429 原文 `user_rate_limit_exceeded. 用户级限流` 不含模型名，所以走了账号级。
+第一版 PR 把 429 改成 404 是错的方向：404 落进 `failOther`，既丢了 `guard-retry-after-ms` 换算出的
+`retry-after`，也违反 ERROR-CODES R4（404 只用于模型不存在）。作者按评审意见（2026-12-07）改写为
+「保持 429，只在 message 里点名本次模型」。
+
+改动（作者 @Lyotoc，PR #11）：
+
+- `src/status.mjs`：新增 `nameModelOn429()` —— 只加前缀点名裸模型名，状态码 / `retry-after` / 其余头一律不动；
+  非 JSON / 无 `error` 对象 / 没有模型名 / 已点名 原样返回（R7 保留上游原文）。
+- `src/chat.mjs`：429 分支改成 `nameModelOn429(await rewriteRefusal(r), modelOf(finalBody))`，
+  **顺序在 rewriteRefusal 之后**（那时 retry-after 才算好）。
+- `tests/rate-limit-cooldown.test.mjs`：作者新增 12 条（点名 / 保 429 / 保 retry-after / 原文 / 前缀 / 幂等 /
+  非 429 / 非 JSON / TPM 形状 / R4 静态检查）。
+
+维护者补充（2026-12-23，合入后同批发布）：
+
+- 作者原实现的幂等判据是 `original.includes(bare)`：原文写「`glm-540` 通道拥堵」时会被当成已点名而跳过改写，
+  但宿主 `namesModel()` 按完整 token 边界匹配、根本不会命中 `glm-54` —— 结果仍是账号级锁。
+  新增 `mentionsModelToken()`（逐字移植宿主 `routing.go:3254` 判据）替换 `includes`，并补 3 条测试
+  （`glm-540` 子串陷阱 / 完整 token 仍幂等 / 边界与宿主一致）。
+- 本地验证只到「按宿主源码移植的 `namesModel` 探针 + 单测」：改写前 `modelNamed=false`、改写后 `true`、
+  `status=429`、`retry-after=1216`。**没有**在本机 magpie 网关上真实复跑上游 429；作者 2026-12-17 的现网
+  验证（`limit-notices.json` 出现 `dumate@<id>/glm-53-flash`、同账号其它模型 200）是他们的实测，未独立复现。
+
+验证：`node scripts/check.mjs` 45/45；`node --test tests/*.test.mjs` **957 pass / 0 fail**；`node scripts/score.mjs` 自动分 63/65；
+`node scripts/privacy-scan.mjs` PASS；`node scripts/check-error-codes.mjs .` 0 失败；`npm pack --dry-run` 183 files。
+
+
 ## 0.1.37
 
 ### 诊断日志不再静默丢样本；更正 0.1.36 里三处把示例数值写成样本的表述

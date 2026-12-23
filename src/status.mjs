@@ -248,8 +248,10 @@ export async function nameModelOn429(res, model) {
   if (!err || typeof err !== "object" || Array.isArray(err)) return res
 
   const original = String(err.message ?? err.msg ?? err.detail ?? "").trim()
-  // 幂等：已经点过名就原样交回，别叠第二遍
-  if (original.toLowerCase().includes(bare.toLowerCase())) return res
+  // 幂等：已经以**完整 id token** 点过名才原样交回。子串不算 —— 原文写「glm-540 通道拥堵」时，
+  // `includes("glm-54")` 会让本函数跳过，而宿主 `namesModel()` 同样按 token 边界匹配、不会命中；
+  // 结果是不点名、宿主继续锁整个账号。所以这里与宿主同一条判据（`:3254` 逐字移植）。
+  if (mentionsModelToken(original, bare)) return res
 
   const secs = Number(res.headers.get("retry-after"))
   const wait = Number.isFinite(secs) && secs > 0 ? `约 ${Math.round(secs)} 秒后恢复` : "稍后恢复"
@@ -263,4 +265,33 @@ export async function nameModelOn429(res, model) {
     statusText: res.statusText,
     headers, // ← retry-after 原样带出去
   })
+}
+
+/**
+ * 错误体里是否已经以**完整 id token** 出现了模型名。
+ * 与宿主 `internal/gateway/routing.go` 的 `namesModel()` 同一判据：id 字符 = [a-z0-9._-]，
+ * 前一个字符不能是 id 字符（或 `:` 后的 id 字符），后一个字符不能接成更长的 id。
+ * 例：name=glm-54 时「glm-540」不算、「glm-54 通道」算、「模型 glm-54」算。
+ * @param {string} text 错误体里的原文（或任意字符串）
+ * @param {string} name 裸模型名
+ * @returns {boolean}
+ */
+export function mentionsModelToken(text, name) {
+  const words = String(text ?? "").toLowerCase()
+  const n = String(name ?? "").toLowerCase()
+  if (!n) return false
+  const idByte = (ch) => (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "-" || ch === "_" || ch === "."
+  for (let from = 0; ;) {
+    const i = words.indexOf(n, from)
+    if (i < 0) return false
+    const end = i + n.length
+    from = i + 1
+    if (i > 0 && (idByte(words[i - 1]) || (words[i - 1] === ":" && i > 1 && idByte(words[i - 2])))) continue
+    if (end < words.length) {
+      const b = words[end]
+      // 句末的 "." 允许（`glm-54.` 算点名过）；后面还接 id 字符的 "." 不算
+      if (idByte(b) && !(b === "." && (end + 1 === words.length || !idByte(words[end + 1])))) continue
+    }
+    return true
+  }
 }
