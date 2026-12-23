@@ -158,6 +158,15 @@ function sideError(e) {
   if (e?.signIn === "expired") {
     return { outcome: "expired", credit: 0, message: "登录已失效，请重新登录", signIn: "expired" }
   }
+  // 2026-12-20 起官方活动做了客户端版本校验：旧客户端写签到会拿到 410105。
+  // 这是版本门槛，不是登录失效 —— 不能诱导用户反复重登/反复重试。
+  if (e?.code === "version_blocked" || Number(e?.bizCode) === 410105) {
+    return {
+      outcome: "failed",
+      credit: 0,
+      message: cardText(e?.message || "官方活动要求更新客户端版本（code 410105）：请更新 DuMate 桌面端/插件，或到官方 App 手动签到"),
+    }
+  }
   if (e?.captcha === true || looksLikeCaptcha(e?.message)) {
     return { outcome: "captcha", credit: 0, message: "厂商要求验证码，请到官方 App 手动签到" }
   }
@@ -242,6 +251,13 @@ async function webRequest(fetchImpl, base, creds, path, { method = "GET", body }
     } else {
       e.captcha = true // HTML/非 JSON = 验证码形态，永不自动解
     }
+    throw e
+  }
+  if (Number(j.code) === 410105) {
+    const e = new Error("官方活动要求更新客户端版本（code 410105）：请更新 DuMate 桌面端/插件，或到官方 App 手动签到")
+    e.status = 200
+    e.bizCode = j.code
+    e.code = "upstream_error"
     throw e
   }
   if (j.code === 0 && j.success !== false) return j.result

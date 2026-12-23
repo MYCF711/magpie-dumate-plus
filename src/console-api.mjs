@@ -19,6 +19,7 @@ import {
   DESKTOP_UA,
   EXPIRED_API_CODES,
 } from "./context.mjs"
+import { csrfTokenFromCookieHeader } from "./cookie.mjs"
 
 const TIMEOUT_MS = 15_000
 const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in/i
@@ -130,6 +131,16 @@ export async function readConsoleResponse(res, url = "") {
     })
   }
   // 200 信封
+  // 官方活动版本校验（2026-12-20 起）：旧客户端写 loginBonus 会拿到 410105 ——
+  // 这不是登录失效，别让人去重登；直接告诉他更新客户端/去官方端手动签到。
+  if (Number(body?.code) === 410105) {
+    throw apiError("官方活动要求更新客户端版本（code 410105）：请更新 DuMate 桌面端/插件，或到官方 App 手动签到", {
+      status: 200,
+      code: "upstream_error",
+      signIn: "kept",
+      bizCode: 410105,
+    })
+  }
   if (expiredFromBody(body, text)) {
     throw apiError(messageText(body?.message) || "console 会话失效（业务码）", {
       status: 200,
@@ -154,12 +165,14 @@ export async function readConsoleResponse(res, url = "") {
  * @returns {{get:(path:string, query?:Record<string,string>)=>Promise<*>, post:(path:string, body?:*)=>Promise<*>, base:string}}
  */
 export function createConsoleApi({ cookieHeader, csrftoken, deviceId, deviceIdFor, base = CONSOLE_BASE, fetchImpl = fetch, channel = CHANNEL }) {
+  // manual 源 / 旧记录可能只传了 Cookie 头没传对 csrftoken：头里有 bce-user-info 就以它为准。
+  const fixedCsrf = String(csrftoken ?? "") || csrfTokenFromCookieHeader(cookieHeader)
   async function request(method, path, { query, body } = {}) {
     let dev = deviceId
     if (deviceIdFor) {
       try { dev = (await deviceIdFor()) || deviceId } catch { /* 解析失败用固定值 */ }
     }
-    const headers = consoleHeaders({ cookieHeader, csrftoken, deviceId: dev, channel, base })
+    const headers = consoleHeaders({ cookieHeader, csrftoken: fixedCsrf, deviceId: dev, channel, base })
     let url = `${base}${path}`
     if (query && Object.keys(query).length) {
       url += `?${new URLSearchParams(query).toString()}`
@@ -238,13 +251,16 @@ export function mergeSetCookies(cookieHeader, setCookies) {
  */
 export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = CONSOLE_BASE, fetchImpl = fetch, channel = CHANNEL }) {
   let header = cookieHeader
+  // manual 粘贴的 Cookie 头没有 domain，extractCsrfToken 会返回空；这里直接从头里取 bce-user-info，
+  // 否则登录收尾会把 csrftoken 记成 bceAccountId（#18 的根因）。
+  const fixedCsrf = String(csrftoken ?? "") || csrfTokenFromCookieHeader(cookieHeader)
   let lastError = null
   for (let attempt = 0; attempt < 2; attempt++) {
     let res
     try {
       res = await fetchImpl(`${base}/api/dumate/user/info`, {
         method: "GET",
-        headers: consoleHeaders({ cookieHeader: header, csrftoken, deviceId, channel, base }),
+        headers: consoleHeaders({ cookieHeader: header, csrftoken: fixedCsrf || csrfTokenFromCookieHeader(header), deviceId, channel, base }),
         redirect: "manual",
         signal: AbortSignal.timeout(TIMEOUT_MS),
       })
@@ -275,7 +291,7 @@ export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = 
         result: result ?? {},
         cookieHeader: header,
         // csrftoken 自救：cookie 里没有 bce-user-info 时用 bceAccountId（web 端口径）
-        csrftoken: csrftoken || uid,
+        csrftoken: fixedCsrf || csrfTokenFromCookieHeader(header) || uid,
       }
     } catch (e) {
       lastError = e

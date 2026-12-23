@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createCheckin } from "../src/checkin.mjs"
+import { createCheckin, createCheckinSides } from "../src/checkin.mjs"
 import { PATHS } from "../src/tasks.mjs"
 
 const INFO = "/api/dumate/points/loginBonusInfo"
@@ -399,4 +399,39 @@ test("cardText 截断：长文案挤爆 200 码点时奖品指引仍完整保留
   assert.ok(r.message.startsWith("🎁"))
   assert.ok(r.message.includes("联系方式"), "至少第一条领取指引完整保留")
   assert.ok(r.prizes.every((p) => p.includes("官方端")), "prizes 字段里每条指引完整（不受截断影响）")
+})
+// ── #18：410105 是版本门槛，不是「登录失效」 ──────────────────────────────
+test("web 端 410105：说清要更新客户端，不当成登录失效", async () => {
+  const body410 = JSON.stringify({
+    code: 410105, message: "您当前版本无法参加此活动，请更新成最新版本", success: false, result: false,
+  })
+  const webRoutes = {}
+  for (const host of ["dumate.baidu.com", "www.dumate.cn"]) {
+    webRoutes[`GET ${host}${INFO}`] = () => new Response(body410, { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const creds = {
+    cookieHeader: "BDUSS=fake-bduss", csrftoken: "", bceAccountId: "acct-test",
+    cookies: [{ name: "BDUSS", value: "fake-bduss", domain: ".baidu.com" }], source: "manual",
+  }
+  const deps = makeDeps({ creds, webRoutes })
+  const runSides = createCheckinSides(deps)
+  const r = await runSides(creds, FIXED_NOW)
+  assert.equal(r.outcome, "failed")
+  assert.equal(r.anyExpired, false, "410105 不是登录失效")
+  assert.match(r.message, /410105|更新/, "要告诉用户这是版本门槛")
+  assert.doesNotMatch(r.message, /登录已失效/)
+})
+
+test("console 端 410105：同样落版本门槛文案", async () => {
+  const api = {
+    get: async () => { throw Object.assign(new Error("官方活动要求更新客户端版本（code 410105）：请更新 DuMate 桌面端/插件，或到官方 App 手动签到"), { status: 200, code: "upstream_error", bizCode: 410105, signIn: "kept" }) },
+    post: async () => { throw new Error("unreachable") },
+  }
+  const deps = makeDeps({ creds: { ...CREDS, cookies: COOKIES.filter((c) => c.name === "bce-sessionid"), cookieHeader: "bce-sessionid=fake-session" } })
+  deps.consoleApiFor = () => api
+  const runSides = createCheckinSides(deps)
+  const r = await runSides({ ...CREDS, cookies: COOKIES.filter((c) => c.name === "bce-sessionid"), cookieHeader: "bce-sessionid=fake-session" }, FIXED_NOW)
+  assert.equal(r.outcome, "failed")
+  assert.equal(r.anyExpired, false)
+  assert.match(r.message, /410105/)
 })

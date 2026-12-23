@@ -150,9 +150,29 @@ export function extractCsrfToken(cookies, hostname) {
   return ""
 }
 
-/** PC/console 会话必需 cookie 是否齐备（bce-sessionid 或 bce-long-term-sessionid）。 */
-export function hasRequiredCookies(cookies) {
-  return (cookies ?? []).some(
+/**
+ * 从 **Cookie 头**里取 csrftoken：即 `bce-user-info` 的值（去首尾引号）。
+ *
+ * 为什么不能直接用 `extractCsrfToken()`：手动粘贴的 Cookie 头（`parseCookieHeader`）没有
+ * `domain`，而那支函数按官方语义要求 host 与 domain **都**存在且严格匹配，于是永远返回空，
+ * 调用方回退成 `bceAccountId`。这件事只在写端点暴露：GET loginBonusInfo 不看 csrftoken、
+ * 读正常；POST loginBonus 带着「账号 id 冒充的 csrftoken」被服务端判成「登录凭证已过期」。
+ * （issue #18：本地 source=desktop 成功、NAS source=manual 失败，Cookie 指纹一致 —— 差的正是这个头。）
+ *
+ * 头本身是给 console host 的，所以头里的 `bce-user-info` 直接就是 console 的 csrf 值，
+ * 不需要再问 domain。
+ * @param {string} header Cookie 请求头
+ * @returns {string} 没有该 cookie 时返回空串
+ */
+export function csrfTokenFromCookieHeader(header) {
+  const m = String(header ?? "").match(/(?:^|;\s*)bce-user-info=([^;]*)/)
+  if (!m) return ""
+  return String(m[1] ?? "").trim().replace(/^["']+|["']+$/g, "")
+}
+
+/**
+ * PC/console 会话必需 cookie 是否齐备（bce-sessionid 或 bce-long-term-sessionid）。 */
+export function hasRequiredCookies(cookies) {  return (cookies ?? []).some(
     (c) => SESSION_COOKIE_NAMES.includes(c?.name) && typeof c.value === "string" && c.value !== "",
   )
 }
