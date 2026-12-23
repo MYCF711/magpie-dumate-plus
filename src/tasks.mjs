@@ -250,7 +250,7 @@ async function consolePostRaw(fetchImpl, creds, deviceId, path, body, extraHeade
   if (!j || typeof j !== "object") {
     const e = new Error(`上游返回非 JSON（HTTP ${res.status}）`)
     e.status = res.status
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401 || (res.status === 403 && LOGIN_RE.test(text))) {
       e.code = "session_expired"
       e.signIn = "expired"
     } else {
