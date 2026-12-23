@@ -188,3 +188,27 @@ test("readConsoleResponse：success:false 即使 code 0 也算失败", async () 
     (e) => e.signIn === "kept",
   )
 })
+// ── #18：manual 源的 csrftoken 必须取 Cookie 头里的 bce-user-info ─────────
+test("createConsoleApi：csrftoken 传空时自动从 Cookie 头取 bce-user-info", async () => {
+  const f = mockFetch([okEnvelope({ ok: true })])
+  const cookieHeader = 'bce-sessionid=FAKE; bce-user-info="2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789"'
+  const api = createConsoleApi({ ...CREDS, cookieHeader, csrftoken: "", fetchImpl: f })
+  await api.post("/api/dumate/points/loginBonus", {})
+  assert.equal(f.calls[0].init.headers.csrftoken, "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789")
+})
+
+test("fetchUserInfo：csrftoken 传空时从 Cookie 头取，不再记成 bceAccountId", async () => {
+  const f = mockFetch([okEnvelope({ bceAccountId: "acct-9", displayName: "昵称" })])
+  const cookieHeader = 'bce-sessionid=FAKE; bce-user-info="2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789"'
+  const out = await fetchUserInfo({ ...CREDS, cookieHeader, csrftoken: "", fetchImpl: f })
+  assert.equal(f.calls[0].init.headers.csrftoken, "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789")
+  assert.equal(out.csrftoken, "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789")
+})
+
+test("readConsoleResponse：410105 是版本门槛（version_blocked），不是登录失效", async () => {
+  const res = jsonRes({ code: 410105, message: "您当前版本无法参加此活动，请更新成最新版本", success: false, result: false })
+  await assert.rejects(
+    readConsoleResponse(res),
+    (e) => e.code === "upstream_error" && e.bizCode === 410105 && e.signIn === "kept" && /410105/.test(e.message) && /更新/.test(e.message),
+  )
+})

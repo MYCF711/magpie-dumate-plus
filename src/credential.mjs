@@ -4,7 +4,7 @@
 
 import { createHash } from "node:crypto"
 import { CONSOLE_BASE } from "./context.mjs"
-import { extractCsrfToken, cookieFingerprint, parseCookieHeader } from "./cookie.mjs"
+import { extractCsrfToken, csrfTokenFromCookieHeader, cookieFingerprint, parseCookieHeader } from "./cookie.mjs"
 
 /**
  * 读取原始凭据，优先级为 access → key → token，并去掉首尾空白。
@@ -103,9 +103,18 @@ export function credsOf(auth) {
       ? parseCookieHeader(cookieHeader)
       : []
   const bceAccountId = String(meta.bceAccountId ?? auth?.uid ?? "")
-  // csrftoken = bce-user-info cookie 值；缺失时用 bceAccountId 自救（web 端口径）
+  // csrftoken = bce-user-info 值。
+  // 手动 Cookie 迁移（source=manual）的 cookies 没有 domain、旧记录里 metadata.csrftoken
+  // 还可能存的是回退值 bceAccountId —— 所以：
+  //   ① 先看 cookies 上带 domain 的 bce-user-info（desktop 源）；
+  //   ② 再看 Cookie 头里的 bce-user-info（manual 源 / 旧记录自愈）；
+  //   ③ metadata.csrftoken 只有在不是「账号 id 冒充」时才优先（保留旧测试的显式覆盖语义）；
+  //   ④ 都没有才回退 bceAccountId。
+  // 少了 ②，manual 源就会把账号 id 当 csrftoken 发出去 → 写端点被判「登录凭证已过期」（#18）。
+  const cookieCsrf = extractCsrfToken(cookies, CONSOLE_HOST) || csrfTokenFromCookieHeader(cookieHeader)
+  const metaCsrf = String(meta.csrftoken ?? "")
   const csrftoken =
-    String(meta.csrftoken ?? "") || extractCsrfToken(cookies, CONSOLE_HOST) || bceAccountId
+    (metaCsrf && metaCsrf !== bceAccountId ? metaCsrf : cookieCsrf) || metaCsrf || bceAccountId
   const displayName = String(meta.displayName ?? auth?.accountId ?? "")
   const uid = bceAccountId || String(auth?.uid ?? "") || (cookieHeader ? cookieFingerprint(cookieHeader) : "")
   return {

@@ -16,6 +16,7 @@ import {
   filterExpiredCookies,
   buildCookieHeader,
   extractCsrfToken,
+  csrfTokenFromCookieHeader,
   hasRequiredCookies,
   cookieFingerprint,
   parseCookieHeader,
@@ -227,4 +228,16 @@ test("parseCookieHeader：拆分、去首尾引号、跳过无名字段", () => 
   ])
   assert.deepEqual(parseCookieHeader(""), [])
   assert.deepEqual(parseCookieHeader(null), [])
+})
+// ── #18：手动粘贴 Cookie 头里的 bce-user-info 必须能当 csrftoken 用 ─────
+test("csrfTokenFromCookieHeader：头里的 bce-user-info 值（去引号）", () => {
+  assert.equal(
+    csrfTokenFromCookieHeader('BAIDUID=FAKE; bce-user-info="2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789"; bce-sessionid=FAKE'),
+    "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789",
+  )
+  assert.equal(csrfTokenFromCookieHeader("bce-user-info='tok'; a=b"), "tok")
+  assert.equal(csrfTokenFromCookieHeader("bce-user-info=; a=b"), "")
+  assert.equal(csrfTokenFromCookieHeader("x-bce-user-info=no; a=b"), "", "名字必须整段是 bce-user-info，别被前缀骗")
+  assert.equal(csrfTokenFromCookieHeader(""), "")
+  assert.equal(csrfTokenFromCookieHeader(null), "")
 })

@@ -3,6 +3,40 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.39
+
+### issue #18：NAS（manual 源）写签到被判「登录凭证已过期」—— manual 源丢了 csrftoken；410105 不再混成登录失效
+
+现场（@Secular2020，0.1.37）：同一账号本地 `source=desktop` 的 `POST loginBonus` 返回
+`{"code":0,"success":true,"result":true}`；NAS 用同一份 Cookie 头（`source=manual`）POST 返回
+`{"success":false,"message":{"global":"登录凭证已过期，请重新登录"}}`；而 NAS 的
+`GET loginBonusInfo` 与 `GET app/token/get` 都正常。
+
+代码层根因（离线复现）：`parseCookieHeader()` 产出的 cookie **没有 `domain`**（手动粘贴的头本来就没有）；
+而 `extractCsrfToken()` 按官方语义要求 host 与 domain 都严格匹配，于是 manual 源永远取不到
+`bce-user-info` 的值 → 回退 `bceAccountId`（账号 id）当 csrftoken。desktop 源的 cookies 带 domain，
+metadata 里存的是 `bce-user-info` 的真实值。两边 Cookie 头一致、只有 `csrftoken` 不同，而读写端点正好分开：
+GET 不校验 csrftoken、POST 校验 —— 于是出现「读正常、写被拒成登录凭证已过期」。
+
+修复（`src/`，零新依赖）：
+
+- `src/cookie.mjs`：新增 `csrfTokenFromCookieHeader()` —— 从 Cookie 头取 `bce-user-info` 值（去首尾引号）；
+  手动头里的名字整段必须是 `bce-user-info`（不被前缀骗）。
+- `src/credential.mjs`：`csrftoken` 解析顺序改为「带 domain 的 cookie → Cookie 头里的 bce-user-info →
+  metadata.csrftoken（但若是旧版回退的账号 id 就让位）→ bceAccountId」：旧 manual 记录升级后自愈，不用重登。
+- `src/console-api.mjs`：`createConsoleApi` / `fetchUserInfo` 在 csrftoken 为空时从 Cookie 头补；
+  200 业务码 `410105` 单列为版本门槛（`code: upstream_error` + `bizCode: 410105`、`signIn: kept`，不污染错误码词表），文案写明「更新客户端 / 到官方 App 手动签到」。
+- `src/checkin.mjs`：web 与 console 两侧的 `410105` 都落成「版本门槛」文案，不再出现「登录已失效」。
+
+验证：全量单测 **966 pass / 0 fail**；新增 9 条（Cookie 头取 csrf / manual 源与旧记录自愈 / 无 bce-user-info 仍回退 /
+console API 自动补 / fetchUserInfo 不再把 csrf 记成账号 id / 410105 `bizCode` / checkin 双侧 410105 文案）。
+门禁：`check.mjs` 45/45、`check-docs` 4/4、`score` 63/65、`privacy-scan` PASS、`check-error-codes` 0 失败、`npm pack --dry-run` 183 files。
+
+未验：没有报者那台 NAS 的真实账号凭证做端到端复测 —— 本修复依据是代码路径与离线复现；
+未改 12-20 双端活动（PC/console + web）的领取拆分逻辑；若服务端继续抬高客户端版本门槛，本版只把 410105
+归因成版本问题，不绕过校验。
+
+
 ## 0.1.38
 
 ### 429 只搁置被限流的那个模型：错误体点名模型（PR #11，@Lyotoc）

@@ -89,3 +89,58 @@ test("通用层回归：rawCredentialOf / fingerprint / kind / uidOf", () => {
   assert.equal(uidOf({ uid: "u1" }), "u1")
   assert.deepEqual(metadataOf(null), {})
 })
+// ── #18：手动 Cookie 源（无 domain）必须从 Cookie 头取到 csrftoken ───────
+// 现场：同一账号本地 source=desktop 写签到成功、NAS source=manual 写被拒「登录凭证已过期」，
+// 而 Cookie 指纹一致；差的是 csrftoken —— manual 的 cookies 没 domain，extractCsrfToken 为空，
+// 旧逻辑回退 bceAccountId 当 csrftoken，写端点被判凭证过期（读端点不看它所以正常）。
+test("credsOf：manual 源（cookies 无 domain）从 Cookie 头取 bce-user-info 当 csrftoken", () => {
+  const header = 'BAIDUID=FAKE; bce-sessionid=FAKE-SESSION; bce-user-info="2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789"'
+  const auth = {
+    type: "oauth",
+    access: "cookie:" + header,
+    refresh: "",
+    expires: 0,
+    accountId: "昵称",
+    uid: "BD5195000",
+    metadata: {
+      kind: "cookie",
+      cookies: [
+        { name: "BAIDUID", value: "FAKE" },
+        { name: "bce-sessionid", value: "FAKE-SESSION" },
+        { name: "bce-user-info", value: "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789" },
+      ],
+      bceAccountId: "BD5195000",
+      source: "manual",
+      // 旧版本手动登录把回退值（账号 id）写进了 metadata；升级后要能自愈
+      csrftoken: "BD5195000",
+    },
+  }
+  const c = credsOf(auth)
+  assert.equal(c.csrftoken, "2026-01-01T00:00:00Z|abcdef0123456789abcdef0123456789")
+  assert.notEqual(c.csrftoken, "BD5195000")
+})
+
+test("credsOf：manual 新记录（metadata 无 csrftoken）同样从头里取", () => {
+  const header = 'bce-sessionid=FAKE; bce-user-info="2026-02-02T00:00:00Z|0123456789abcdef0123456789abcdef"'
+  const auth = {
+    type: "oauth",
+    access: "cookie:" + header,
+    refresh: "",
+    expires: 0,
+    uid: "acct-2",
+    metadata: { kind: "cookie", bceAccountId: "acct-2", source: "manual" },
+  }
+  assert.equal(credsOf(auth).csrftoken, "2026-02-02T00:00:00Z|0123456789abcdef0123456789abcdef")
+})
+
+test("credsOf：真实 bce-user-info 缺失仍回退账号 id（不破坏原有自救）", () => {
+  const auth = {
+    type: "oauth",
+    access: "cookie:bce-sessionid=FAKE; BAIDUID=FAKE",
+    refresh: "",
+    expires: 0,
+    uid: "acct-3",
+    metadata: { kind: "cookie", bceAccountId: "acct-3", source: "manual" },
+  }
+  assert.equal(credsOf(auth).csrftoken, "acct-3")
+})
