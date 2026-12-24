@@ -1,6 +1,6 @@
 {
   "name": "magpie-dumate-plus",
-  "version": "0.1.39",
+  "version": "0.1.40",
   "description": "magpie / OpenCode provider plugin for Baidu DuMate (百度搭子): desktop-client cookie import, gateway chat with reasoning mapping, live model catalog, points quota and daily check-in.",
   "type": "module",
   "main": "./index.mjs",

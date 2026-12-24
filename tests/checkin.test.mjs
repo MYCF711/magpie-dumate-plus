@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { billKey, isPositiveGrant, reconcileCheckin } from '../src/checkin.mjs'
+import { billKey, createCheckinSides, isPositiveGrant, reconcileCheckin } from '../src/checkin.mjs'
 
 const done = { outcome: 'done', credit: 0, message: '今日已签到' }
 
@@ -149,4 +149,33 @@ test('pointsOf 与 hasRewardBill 可适配其他账单字段', () => {
 
   assert.equal(result.credit, 20)
   assert.equal(result.hasNewRewardBill, true)
+})
+
+// ── web 端 4xx 归因：403 不是登录失效（WAF/风控不杀账号），401 才判 expired ──────
+test('web 端 403 且无登录文案：不判登录失效（WAF/风控 403 不杀账号）', async () => {
+  const run = createCheckinSides({
+    consoleApiFor: () => ({}),
+    fetch: async () => new Response('<html>blocked</html>', { status: 403 }),
+  })
+  const r = await run({ cookieHeader: 'BDUSS=abc' }, Date.now())
+  assert.equal(r.anyExpired, false)
+  assert.notEqual(r.sides[0].outcome, 'expired')
+})
+
+test('web 端 403 且带登录文案：仍判登录失效', async () => {
+  const run = createCheckinSides({
+    consoleApiFor: () => ({}),
+    fetch: async () => new Response('登录凭证已过期', { status: 403 }),
+  })
+  const r = await run({ cookieHeader: 'BDUSS=abc' }, Date.now())
+  assert.equal(r.anyExpired, true)
+})
+
+test('web 端 401：仍判登录失效', async () => {
+  const run = createCheckinSides({
+    consoleApiFor: () => ({}),
+    fetch: async () => new Response('unauthorized', { status: 401 }),
+  })
+  const r = await run({ cookieHeader: 'BDUSS=abc' }, Date.now())
+  assert.equal(r.anyExpired, true)
 })
