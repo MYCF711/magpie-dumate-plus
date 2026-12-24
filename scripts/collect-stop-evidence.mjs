@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 
-const GATED = new Set(["gpt-6-1-sol", "gpt-6-2-astra"])
+const GATED = new Set(["gpt-6-1-sol", "gpt-6-2-astra", "BG-6.1-S", "BG-6.2-A"])
 
 /** 目标模型？去 provider 前缀、小写、点改横线。 */
 function normModel(m) {

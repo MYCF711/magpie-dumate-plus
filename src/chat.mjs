@@ -39,8 +39,9 @@ import { clampBodyNames } from "./name-clamp.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 
-/** issue #1：会把 <think> 推理写进 delta.content 的模型（只对它们包流）。 */
-const THINK_IN_CONTENT_MODELS = ["gpt-6-1-sol", "gpt-6-2-astra"]
+/** issue #1：会把 <think> 推理写进 delta.content 的模型（只对它们包流）。
+ *  2026-12-09 上游改名为 BG-*，新 id 一并门控。 */
+const THINK_IN_CONTENT_MODELS = ["gpt-6-1-sol", "gpt-6-2-astra", "BG-6.1-S", "BG-6.2-A"]
 
 /**
  * 从请求体判断是否门控模型。

@@ -128,7 +128,7 @@ export const MODELS = [
   ["deepseek-v4-pro", "DeepSeek-V4 Pro", 1_000_000, 384_000, false],
   ["kimi-k3", "Kimi K3", 1_048_576, 1_048_576, false],
   ["glm-54", "GLM-5.4", 1_000_000, 128_000, false],
-  ["gpt-6-sol", "GPT-6 Sol", 1_050_000, 128_000, false],
+  ["BG-6-S", "GPT-6 Sol", 1_050_000, 128_000, false],
   ["qwen4-max", "Qwen4 Max", 983_000, 128_000, false],
 ]
 
