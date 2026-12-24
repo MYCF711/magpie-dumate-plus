@@ -3,6 +3,21 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.40
+
+### 403 不再一律判登录失效：401 或正文带登录文案才算（PR #21，@huangx3137-png）
+
+现场：webRequest / tasks 的非 JSON 与业务错误分支把任意 401/403 都标成 `signIn: expired`。DuMate 上游的 WAF/风控也会回 403（非登录文案）；一旦误标，宿主会把整个账号按 lapsed 停用，用户被迫逐个重登（作者现场：21 个账号里 19 个被 lapsed 挡住，cookie 实际全活）。
+
+- 401 仍判失效（语义确定）；
+- 403 仅在正文/消息带登录文案（`LOGIN_RE`）时判失效；
+- 其余 403 按原样透传（HTML 仍归 captcha 形态，不自动解）；
+- 回归 3 条（作者测试原样保留）：403 无文案不 expired、403 带文案 expired、401 expired。
+
+验证：全量单测 **969 pass / 0 fail / 0 skipped**；新增 `tests/checkin.test.mjs` 3 条；`node scripts/check.mjs` 45 项通过；`privacy-scan` 另行跑；`npm pack --dry-run` 通过。
+未验：没有真实上游 403 WAF 响应做端到端复测；依据为代码路径、作者现场与离线测试。`tasks.mjs` 的 `consolePostRaw` 403 分支未加直接单测（我审阅确认 `text` 在作用域内，403 无登录文案时落 `upstream_error`/`captcha`）。
+
+
 ## 0.1.39
 
 ### issue #18：NAS（manual 源）写签到被判「登录凭证已过期」—— manual 源丢了 csrftoken；410105 不再混成登录失效
